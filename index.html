@@ -42,7 +42,7 @@ document.getElementById('setinterval').onclick = () => ipcRenderer.send('set-int
 document.getElementById('pick').addEventListener('mousedown', (e) => {
   ipcRenderer.send('pick-window');
 });
-document.getElementById('refresh').onclick = () => ipcRenderer.send('refresh-pool');
+const _r=document.getElementById('refresh'); if(_r) _r.onclick = () => ipcRenderer.send('refresh-pool');
 document.getElementById('test').onclick = () => ipcRenderer.send('test-pool');
 document.getElementById('addsub').onclick = () => {
   const u = document.getElementById('suburl').value.trim();
