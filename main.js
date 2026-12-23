@@ -85,7 +85,7 @@ async function initPool(source) {
       }
     } catch {} }
     proxiesBlock = aggBlock + privBlock;
-    const names = [...proxiesBlock.matchAll(/^- name:\s*(.+)$/gm)].map((x) => x[1].trim()).concat([...proxiesBlock.matchAll(/^- \{name:\s*([^,}]+)/gm)].map((x) => x[1].trim()));
+    const names = [...proxiesBlock.matchAll(/^- name:\s*(.+)$/gm)].map((x) => x[1].trim()).concat([...proxiesBlock.matchAll(/^- \{[^}]*?\"?name\"?:\s*\"?([^,\"}]+)/gm)].map((x) => x[1].trim()));
     pool = names.map((n, i) => ({
       name: n, kind: n.endsWith('·家宽') ? '家宽' : n.endsWith('·未知') ? '未知' : '机房', region: (n.match(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*(.+?)-\d+/u)||[])[1] || '其他',
       port: PORT_BASE + i, latency: null, state: 'free',
