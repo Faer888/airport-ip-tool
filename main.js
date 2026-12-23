@@ -29,14 +29,14 @@ function send(channel, msg) {
 }
 function fetchText(url) {
   return new Promise((resolve, reject) => {
-    https.get(url, { headers: { 'User-Agent': 'clash.meta' } }, (res) => {
+    https.get(url, { headers: { 'User-Agent': 'clash.meta' }, timeout: 15000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         return fetchText(res.headers.location).then(resolve, reject);
       }
       let data = '';
       res.on('data', (c) => (data += c));
       res.on('end', () => resolve(data));
-    }).on('error', reject);
+    }).on('timeout', function(){ this.destroy(new Error('拉取超时15秒')); }).on('error', reject);
   });
 }
 function delayOf(item) {
@@ -71,6 +71,7 @@ async function initPool(source) {
       const extras = JSON.parse(fs.readFileSync(extraFile, 'utf8'));
       for (const url of extras) {
         try {
+          send('status', '拉取机场订阅中...');
           const t2 = await fetchText(url);
           const yaml = require('js-yaml');
           const doc = yaml.load(t2);
