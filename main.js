@@ -342,13 +342,25 @@ function startProcessWatcher() {
         const m = line.match(/^"([^"]+\.exe)"/i);
         if (m) names.add(m[1]);
       }
-      if (knownProcs.size === 0) { knownProcs = names; return; }
+      if (knownProcs.size === 0) {
+        knownProcs = names;
+        for (const name of names) {
+          if (/^(chrome|360chrome|360se|msedge|firefox|BitBrowser|MuMu|QQ|WeChat|Telegram)\.exe$/i.test(name) && !procAssign.has(name)) {
+            const item = pickFromPool('家宽优先');
+            if (item) { procAssign.set(name, item); applyProcRule(name, item);
+              send('window-opened', { no: name, node: item.name, kind: item.kind, delay: item.latency });
+              send('status', `已打开软件 ${name} 分配IP: ${item.name}`); }
+          }
+        }
+        return;
+      }
       for (const name of names) {
         const group = name.replace(/(NxDevice|NxSVC|Helper|Service|Update|Tray|Launcher|Render|GPU|Utility|Broker|Host|Agent|Daemon|Worker|Child|Sub|Main|Core|Engine|Plugin|Extension|Monitor|Guard|Watch|Daemon)\.exe$/i, '');
         if (!knownProcs.has(name) && ![...procAssign.keys()].some((k) => k.startsWith(group))) {
           const item = pickFromPool('家宽优先');
           if (item) {
             procAssign.set(name, item);
+            applyProcRule(name, item);
             send('window-opened', { no: name, node: item.name, kind: item.kind, delay: item.latency });
             send('status', `新软件 ${name} 已分配IP: ${item.name}`);
           }
@@ -358,6 +370,7 @@ function startProcessWatcher() {
         if (!names.has(name)) {
           item.state = 'free';
           procAssign.delete(name);
+          delete routeOverrides[name]; writeGlobalCfg(); reloadCore();
           send('window-closed', { no: name });
           send('status', `${name} 已关闭, IP(${item.name})释放回池子`);
         }
@@ -366,33 +379,52 @@ function startProcessWatcher() {
     });
   }, 3000);
 }
+
+let globalMode = '家宽优先';
+function writeGlobalCfg(mode) {
+  globalMode = mode || globalMode;
+  const alive = pool.filter((p) => p.latency && p.kind !== '未知');
+  const res = alive.filter((p) => p.kind === '家宽');
+  const dc = alive.filter((p) => p.kind === '机房');
+  let chosen;
+  if (globalMode === '只用家宽') chosen = res;
+  else if (globalMode === '只用机房') chosen = dc;
+  else if (globalMode === '全部') chosen = alive;
+  else chosen = res.length ? res : dc;
+  const group = 'proxy-groups:\n  - name: POOL\n    type: load-balance\n    strategy: round-robin\n' +
+    '    url: http://www.gstatic.com/generate_204\n    interval: 60\n    proxies:\n' +
+    chosen.map((p) => `      - "${p.name}"`).join('\n') + '\n';
+  const cfg = 'mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: warning\nipv6: false\n' +
+    'external-controller: 127.0.0.1:19090\n' +
+    'tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack: [any:53]\n' +
+    'dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: [223.5.5.5, 8.8.8.8]\n' +
+    'listeners:\n' + alive.map((p) =>
+      `  - name: in-${p.port}\n    type: mixed\n    port: ${p.port}\n    listen: 127.0.0.1\n    proxy: "${p.name}"`).join('\n') + '\n' +
+    'proxies:\n' + proxiesBlock + group +
+    'rules:\n' +
+    Object.entries(routeOverrides).map(([exe, target]) => `  - PROCESS-NAME,${exe},"${target}"\n`).join('') +
+    (currentRoute === '国内直连' ? '  - GEOIP,CN,DIRECT\n  - MATCH,POOL\n' : '  - MATCH,POOL\n');
+  fs.writeFileSync(configPath(), cfg);
+  return chosen;
+}
+function reloadCore() {
+  const data = JSON.stringify({ path: configPath() });
+  const req = http.request({ host: '127.0.0.1', port: 19090, path: '/configs?force=true', method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, (res) => { res.resume(); });
+  req.on('error', () => {});
+  req.end(data);
+}
+function applyProcRule(name, item) {
+  routeOverrides[name] = item.name;
+  writeGlobalCfg();
+  reloadCore();
+}
 function toggleGlobal(mode, route) {
   if (route) currentRoute = route;
   const alive = pool.filter((p) => p.latency && p.kind !== '未知');
   if (!alive.length) { send('status', '等延迟测试完成再开全局模式'); return; }
   if (!globalOn) {
-    let chosen;
-    const res = alive.filter((p) => p.kind === '家宽');
-    const dc = alive.filter((p) => p.kind === '机房');
-    if (mode === '只用家宽') chosen = res;
-    else if (mode === '只用机房') chosen = dc;
-    else if (mode === '全部') chosen = alive;
-    else chosen = res.length ? res : dc;
-    if (!chosen.length) { send('status', '这个分类没有能用的IP'); return; }
-    const group = 'proxy-groups:\n  - name: POOL\n    type: load-balance\n    strategy: round-robin\n' +
-      '    url: http://www.gstatic.com/generate_204\n    interval: 60\n    proxies:\n' +
-      chosen.map((p) => `      - "${p.name}"`).join('\n') + '\n';
-    const cfg = 'mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: warning\nipv6: false\n' +
-      'external-controller: 127.0.0.1:19090\n' +
-      'tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack: [any:53]\n' +
-      'dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: [223.5.5.5, 8.8.8.8]\n' +
-      'listeners:\n' + alive.map((p) =>
-        `  - name: in-${p.port}\n    type: mixed\n    port: ${p.port}\n    listen: 127.0.0.1\n    proxy: "${p.name}"`).join('\n') + '\n' +
-      'proxies:\n' + proxiesBlock + group +
-      'rules:\n' +
-      Object.entries(routeOverrides).map(([exe, target]) => `  - PROCESS-NAME,${exe},${target}\n`).join('') +
-      ((route || currentRoute) === '国内直连' ? '  - GEOIP,CN,DIRECT\n  - MATCH,POOL\n' : '  - MATCH,POOL\n');
-    fs.writeFileSync(configPath(), cfg);
+    const chosen = writeGlobalCfg(mode);
     if (!isAdmin()) { send('status', '全局模式没生效: 不是管理员运行。关掉软件, 右键图标选「以管理员身份运行」'); return; }
     if (core) core.kill();
     core = spawn(corePath(), ['-d', path.dirname(configPath()), '-f', configPath()], { windowsHide: true });
