@@ -1,0 +1,53 @@
+name: Build EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Download mihomo core
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod https://api.github.com/repos/MetaCubeX/mihomo/releases/latest
+          $asset = $rel.assets | Where-Object { $_.name -match 'mihomo-windows-amd64-v.*\.zip$' } | Select-Object -First 1
+          Invoke-WebRequest $asset.browser_download_url -OutFile mihomo.zip
+          Expand-Archive mihomo.zip -DestinationPath mihomo-tmp
+          $exe = Get-ChildItem mihomo-tmp -Filter *.exe | Select-Object -First 1
+          Copy-Item $exe.FullName mihomo.exe
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wintun.zip
+          Expand-Archive wintun.zip -DestinationPath wintun-tmp
+          Copy-Item wintun-tmp/wintun/bin/amd64/wintun.dll wintun.dll
+
+      - name: Install and build
+        run: |
+          npm install
+          npx electron-builder --win portable
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist -Filter *.exe | Select-Object -First 1
+          Copy-Item $exe.FullName SingleIP.exe
+          Compress-Archive -Path SingleIP.exe -DestinationPath SingleIP.zip
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          gh release create latest SingleIP.zip --title "SingleIP latest" --notes "单机单IP浏览器, 下载 SingleIP.zip 解压双击 SingleIP.exe"
