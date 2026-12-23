@@ -233,7 +233,7 @@ Write-Output ($proc.ProcessName + ".exe|" + $pid2 + "|" + $sb.ToString())
       if (!globalOn) toggleGlobal('家宽优先', '全局分配');
       send('window-opened', { no: exe, node: item.name, kind: item.kind, delay: item.latency });
       send('status', `已抓到窗口「${title || exe}」(${exe}), 分配IP: ${item.name}`);
-      if (globalOn) { globalOn = false; toggleGlobal('家宽优先', currentRoute); }
+      if (globalOn) { writeGlobalCfg(); reloadCore(); }
     });
 }
 function disconnect(name) {
@@ -242,7 +242,7 @@ function disconnect(name) {
   delete routeOverrides[name];
   send('window-closed', { no: name });
   send('status', name + ' 已手动断开, IP释放回池子');
-  if (globalOn) { globalOn = false; toggleGlobal('家宽优先', currentRoute); }
+  if (globalOn) { writeGlobalCfg(); reloadCore(); }
 }  // 进程名 -> 'DIRECT' 或节点名
 function setRoute(name, route) {
   const exe = name.endsWith('.exe') ? name : null;
