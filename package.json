@@ -1,0 +1,39 @@
+{
+  "build": {
+    "appId": "com.faer.singleip",
+    "extraResources": [
+      {
+        "from": "mihomo.exe",
+        "to": "mihomo.exe"
+      },
+      {
+        "from": "wintun.dll",
+        "to": "wintun.dll"
+      }
+    ],
+    "files": [
+      "main.js",
+      "index.html",
+      "window.html",
+      "package.json"
+    ],
+    "productName": "SingleIP",
+    "win": {
+      "target": "portable"
+    }
+  },
+  "description": "单机单IP浏览器: 打开一个窗口自动分配一个IP",
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0"
+  },
+  "main": "main.js",
+  "name": "single-ip",
+  "scripts": {
+    "start": "electron ."
+  },
+  "version": "1.0.0",
+  "dependencies": {
+    "js-yaml": "^4.1.0"
+  }
+}

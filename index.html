@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>单机单IP</title>
+<style>
+body{font-family:"Microsoft YaHei",sans-serif;margin:0;background:#f5f5f5}
+#bar{display:flex;gap:8px;align-items:center;padding:10px;background:#fff;border-bottom:1px solid #ddd}
+button{padding:8px 16px;font-size:15px;cursor:pointer}
+#status{padding:10px;color:#333}
+table{width:100%;border-collapse:collapse;background:#fff}
+td,th{border-bottom:1px solid #eee;padding:8px;text-align:left}
+</style></head>
+<body>
+<div id="bar">
+  <select id="mode">
+    <option>家宽优先</option><option>只用家宽</option><option>只用机房</option><option>全部</option>
+  </select>
+  <button id="openchrome">＋ 打开谷歌窗口(每窗口一个IP)</button>
+  <button id="global">开启全局模式(游戏/软件)</button>
+  <button id="pick">◎ 按住拖到窗口上分配IP</button>
+  
+  <button id="test">开始测速</button>
+  <input id="suburl" placeholder="粘贴你的机场订阅链接(只存本机)" style="width:260px">
+  <button id="addsub">添加私有订阅</button>
+  <input id="interval" type="number" min="0" placeholder="定时分钟" style="width:80px">
+  <button id="setinterval">设置定时重拉</button>
+  <select id="route">
+    <option>全局分配</option><option>国内直连</option>
+  </select>
+  <span id="pool"></span>
+</div>
+<div id="status">正在拉取IP池并启动…</div>
+<table><thead><tr><th>窗口</th><th>分配的IP节点</th><th>类型</th><th>延迟ms</th><th>单独设置</th></tr></thead>
+<tbody id="rows"></tbody></table>
+<script>
+const { ipcRenderer } = require('electron');
+const status = document.getElementById('status');
+const rows = document.getElementById('rows');
+document.getElementById('openchrome').onclick = () => {
+  ipcRenderer.send('open-chrome', document.getElementById('mode').value);
+};
+document.getElementById('setinterval').onclick = () => ipcRenderer.send('set-interval', document.getElementById('interval').value);
+document.getElementById('pick').addEventListener('mousedown', (e) => {
+  ipcRenderer.send('pick-window');
+});
+document.getElementById('refresh').onclick = () => ipcRenderer.send('refresh-pool');
+document.getElementById('test').onclick = () => ipcRenderer.send('test-pool');
+document.getElementById('addsub').onclick = () => {
+  const u = document.getElementById('suburl').value.trim();
+  if (u) ipcRenderer.send('add-sub', u);
+};
+document.getElementById('global').onclick = () => {
+  ipcRenderer.send('global-mode', document.getElementById('mode').value, document.getElementById('route').value);
+};
+ipcRenderer.on('global-state', (e, on) => {
+  document.getElementById('global').textContent = on ? '关闭全局模式' : '开启全局模式(游戏/软件)';
+});
+ipcRenderer.on('status', (e, msg) => status.textContent = msg);
+ipcRenderer.on('pool', (e, msg) => document.getElementById('pool').textContent = msg);
+window.setRoute = (name, route) => ipcRenderer.send('set-route', name, route);
+window.disconnect = (name) => ipcRenderer.send('disconnect', name);
+ipcRenderer.on('window-closed', (e, w) => {
+  const tr = document.getElementById('row-' + w.no);
+  if (tr) tr.remove();
+});
+ipcRenderer.on('window-opened', (e, w) => {
+  const tr = document.createElement('tr');
+  tr.id = 'row-' + w.no;
+  tr.innerHTML = `<td>${w.no}</td><td>${w.node}</td><td>${w.kind}</td><td>${w.delay}</td>` +
+    `<td><select onchange="setRoute('${w.no}', this.value)"><option>分配IP</option><option>国内直连</option></select>` +
+    `<button onclick="disconnect('${w.no}')">断开</button></td>`;
+  rows.appendChild(tr);
+});
+</script>
+</body></html>

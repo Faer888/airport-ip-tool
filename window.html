@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>窗口</title>
+<style>
+body{margin:0;font-family:"Microsoft YaHei",sans-serif}
+#tabs{display:flex;gap:4px;padding:6px 6px 0;background:#ddd;align-items:center}
+.tab{padding:6px 14px;background:#bbb;border-radius:6px 6px 0 0;cursor:pointer;max-width:180px;overflow:hidden;white-space:nowrap}
+.tab.active{background:#fff}
+#newtab{padding:4px 12px;cursor:pointer;font-size:16px}
+#bar{display:flex;gap:6px;padding:6px;background:#fff}
+#url{flex:1;padding:6px;font-size:14px}
+button{padding:6px 12px;cursor:pointer}
+webview{width:100%;height:calc(100vh - 92px);display:none}
+webview.active{display:flex}
+</style></head>
+<body>
+<div id="tabs"><button id="newtab" title="新标签页(同窗口同IP)">＋</button></div>
+<div id="bar">
+  <button onclick="cur().goBack()">←</button>
+  <button onclick="cur().goForward()">→</button>
+  <button onclick="cur().reload()">⟳</button>
+  <input id="url" value="https://ipinfo.io/ip">
+  <button onclick="go()">打开</button>
+</div>
+<div id="views"></div>
+<script>
+// 一个窗口 = 一个IP: 窗口里所有标签页共用同一个partition(同一个代理IP)
+const q = new URLSearchParams(location.search);
+const partition = q.get('partition');
+const tabsEl = document.getElementById('tabs');
+const viewsEl = document.getElementById('views');
+const urlBox = document.getElementById('url');
+let tabCount = 0;
+function cur() { return document.querySelector('webview.active'); }
+function newTab(url) {
+  tabCount += 1;
+  const n = tabCount;
+  const tab = document.createElement('div');
+  tab.className = 'tab';
+  tab.innerHTML = '<span>标签' + n + '</span> <b title="关闭标签页">×</b>';
+  tab.onclick = (e) => {
+    if (e.target.tagName === 'B') { closeTab(n); return; }
+    activate(n);
+  };
+  tabsEl.insertBefore(tab, document.getElementById('newtab'));
+  const wv = document.createElement('webview');
+  wv.id = 'wv' + n;
+  wv.setAttribute('partition', partition);
+  wv.src = url || 'https://ipinfo.io/ip';
+  wv.addEventListener('did-navigate', (e) => {
+    if (wv.classList.contains('active')) urlBox.value = e.url;
+  });
+  wv.addEventListener('page-title-updated', (e) => tab.querySelector('span').textContent = e.title.slice(0, 20));
+  viewsEl.appendChild(wv);
+  activate(n);
+}
+function activate(n) {
+  document.querySelectorAll('.tab').forEach((t, i) => t.classList.toggle('active', i === n - 1));
+  document.querySelectorAll('webview').forEach((w) => w.classList.toggle('active', w.id === 'wv' + n));
+  const wv = document.getElementById('wv' + n);
+  if (wv && wv.getURL) { try { urlBox.value = wv.getURL(); } catch (e) {} }
+}
+function closeTab(n) {
+  const tabs = document.querySelectorAll('.tab');
+  const wv = document.getElementById('wv' + n);
+  if (tabs.length <= 1) { window.close(); return; }  // 最后一个标签关掉=关窗口, IP释放回池子
+  tabs[n - 1].remove();
+  if (wv) wv.remove();
+  document.querySelectorAll('.tab').forEach((t, i) => { t.onclick = (e) => {
+    if (e.target.tagName === 'B') { closeTab(i + 1); return; } activate(i + 1); }; });
+  document.querySelectorAll('webview').forEach((w, i) => w.id = 'wv' + (i + 1));
+  activate(1);
+}
+function go() {
+  let u = urlBox.value.trim();
+  if (!/^https?:\/\//.test(u)) u = 'https://' + u;
+  cur().src = u;
+}
+urlBox.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+document.getElementById('newtab').onclick = () => newTab();
+newTab();
+</script>
+</body></html>
