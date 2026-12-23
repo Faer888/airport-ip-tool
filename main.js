@@ -432,7 +432,7 @@ app.whenReady().then(() => {
       send('pool', '警告: 没用管理员身份运行, 全局分配不会生效! 关掉软件右键以管理员身份运行');
       send('status', '警告: 没用管理员身份运行, 全局分配不会生效! 关掉软件, 右键以管理员身份运行');
     }
-    initPool('priv');
+    send('status', '粘贴机场订阅链接, 点添加私有订阅拉取');
     startProcessWatcher();
     watchExtWindows();
   });
