@@ -5,7 +5,6 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 
-const SUB_URL = 'https://faer888.github.io/node-aggregator/clash.yaml';
 const API = 'http://127.0.0.1:19090';
 const PORT_BASE = 20000;
 let controlWin = null;
@@ -27,16 +26,25 @@ function configPath() {
 function send(channel, msg) {
   if (controlWin && !controlWin.isDestroyed()) controlWin.webContents.send(channel, msg);
 }
-function fetchText(url) {
+function fetchText(url, hops) {
+  hops = hops || 0;
   return new Promise((resolve, reject) => {
-    https.get(url, { headers: { 'User-Agent': 'clash.meta' }, timeout: 15000 }, (res) => {
+    if (hops > 5) return reject(new Error('订阅链接跳转次数太多'));
+    let u;
+    try { u = new URL(url); } catch { return reject(new Error('订阅链接格式不对')); }
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.get(u, { headers: { 'User-Agent': 'clash.meta' } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return fetchText(res.headers.location).then(resolve, reject);
+        res.resume();
+        return fetchText(new URL(res.headers.location, u).href, hops + 1).then(resolve, reject);
       }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error('订阅拉取失败, 服务器返回 ' + res.statusCode)); }
       let data = '';
       res.on('data', (c) => (data += c));
       res.on('end', () => resolve(data));
-    }).on('timeout', function(){ this.destroy(new Error('拉取超时15秒')); }).on('error', reject);
+    });
+    req.setTimeout(15000, () => req.destroy(new Error('拉取超时15秒')));
+    req.on('error', reject);
   });
 }
 function delayOf(item) {
@@ -49,22 +57,21 @@ function delayOf(item) {
         try { resolve(JSON.parse(data).delay || null); } catch { resolve(null); }
       });
     });
-    req.setTimeout(6000, () => { req.destroy(); resolve(null); });
+    req.setTimeout(9000, () => { req.destroy(); resolve(null); });
     req.on('error', () => resolve(null));
   });
 }
 
-let aggBlock = '', privBlock = '';
+let privBlock = '';
+let displayName = {};  // 内部安全名 AIR-001 -> 机场原名
 async function initPool(source) {
   try {
-    if (!source || source === 'agg' || source === 'both') {
-      send('status', '拉取聚合IP中…');
-      const text = await fetchText(SUB_URL);
-      const m = text.match(/^proxies:\n([\s\S]*?)^proxy-groups:/m);
-      if (!m) throw new Error('聚合订阅里没找到 proxies 段');
-      aggBlock = m[1];
-    }
-    if (source === 'priv' || source === 'both') {
+    // 机场单独版: 只拉私有机场订阅, 永不拉聚合池
+    if (core) { try { core.kill(); } catch {} core = null; }
+    if (globalOn) { globalOn = false; send('global-state', false); }
+    pool = []; routeOverrides = {}; manualAssign = {}; procAssign.clear(); knownProcs = new Set();
+    privBlock = ''; displayName = {};
+    {
     // 本地私有订阅(只存本机, 不公开): 合并进池子
     try {
       const extraFile = path.join(app.getPath('userData'), 'extra-subs.json');
@@ -77,17 +84,23 @@ async function initPool(source) {
           const doc = yaml.load(t2);
           const list = (doc && doc.proxies) || [];
           if (list.length) {
-            list.forEach((n) => { n.name = '机场-' + n.name; });
-            privBlock = list.map((n) => '- ' + JSON.stringify(n)).join('\n') + '\n';
+            const base = Object.keys(displayName).length;
+            list.forEach((n, i) => {
+              const safe = 'AIR-' + String(base + i + 1).padStart(3, '0');
+              displayName[safe] = '机场-' + n.name;
+              n.name = safe;
+            });
+            privBlock += list.map((n) => '- ' + JSON.stringify(n)).join('\n') + '\n';
             send('status', `已合并私有订阅 ${list.length} 个节点`);
           } else send('status', '私有订阅没解析到节点, 链接格式不对');
         } catch (e) { send('status', '私有订阅拉取失败: ' + e.message); }
       }
     } catch {} }
-    proxiesBlock = aggBlock + privBlock;
+    proxiesBlock = privBlock;
+    if (!proxiesBlock) throw new Error('没拉到机场节点, 检查订阅链接');
     const names = [...proxiesBlock.matchAll(/^- name:\s*(.+)$/gm)].map((x) => x[1].trim()).concat([...proxiesBlock.matchAll(/^- \{[^}]*?\"?name\"?:\s*\"?([^,\"}]+)/gm)].map((x) => x[1].trim()));
     pool = names.map((n, i) => ({
-      name: n, kind: n.endsWith('·家宽') ? '家宽' : n.endsWith('·未知') ? '未知' : '机房', region: (n.match(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*(.+?)-\d+/u)||[])[1] || '其他',
+      name: n, kind: '机房', region: ((displayName[n]||n).match(/香港|台湾|日本|新加坡|美国|韩国|英国|德国|法国|加拿大|澳大利亚|印度|泰国|越南|马来西亚|菲律宾|印尼|荷兰|俄罗斯|巴西|土耳其|阿联酋|HK|TW|JP|SG|US|KR/)||[])[0] || '其他', label: displayName[n] || n,
       port: PORT_BASE + i, latency: null, state: 'free',
     }));
     const res = pool.filter((p) => p.kind === '家宽').length;
@@ -124,14 +137,24 @@ async function testPool() {
     const alive = pool.filter((p) => p.latency && p.kind !== '未知');
     alive.sort((a, b) => a.latency - b.latency);
     pool = alive.concat(pool.filter((p) => !p.latency));
-    send('status', `延迟测试完成: ${total} 个IP里 ${alive.length} 个能用。自动开启全局分配...`);
-    toggleGlobal('家宽优先');  // 软件一打开测完就全自动分配, 不用点任何按钮
+    send('status', `延迟测试完成: ${total} 个IP里 ${alive.length} 个能用。` + (globalOn ? '全局保持开启, 热重载新池子' : '点「开启全局模式」手动开启'));
+    if (globalOn) { writeGlobalCfg(); reloadCore(); }
+    sendPoolTable();
     send('pool', `可用 ${alive.length} 个 (家宽 ${alive.filter(p=>p.kind==='家宽').length} / 机房 ${alive.filter(p=>p.kind==='机房').length})`);
   } catch (e) {
     send('status', '出错: ' + e.message);
   }
 }
 
+function sendPoolTable() {
+  const rows = pool.filter((p) => p.latency).map((p) => {
+    let owner = '';
+    for (const [k, v] of procAssign) if (v === p) owner = k;
+    for (const k in manualAssign) if (manualAssign[k] === p) owner = k;
+    return { name: p.name, delay: p.latency, owner, route: owner ? (routeOverrides[owner] === 'DIRECT' ? '国内直连' : '全局分配') : '' };
+  });
+  send('pool-table', rows);
+}
 let lastRegion = '';
 function pickFromPool(mode) {
   let free = pool.filter((p) => p.state === 'free' && p.latency && !p.name.includes('openvpn'));
@@ -169,7 +192,7 @@ async function openWindow(mode) {
   win.on('closed', () => {
     item.state = 'free';   // 窗口关了, IP回滚池子
     send('window-closed', { no });
-    send('status', `窗口${no} 已关闭, IP(${item.name})已释放回池子`);
+    send('status', `窗口${no} 已关闭, IP(${item.label || item.name})已释放回池子`);
   });
   send('window-opened', { no, node: item.name, kind: item.kind, delay: item.latency });
   const free = pool.filter((p) => p.state === 'free' && p.latency).length;
@@ -225,20 +248,23 @@ Write-Output ($proc.ProcessName + ".exe|" + $pid2 + "|" + $sb.ToString())
       const out = (stdout || '').trim().split('\n').pop() || '';
       const [exe, pid, title] = out.split('|');
       if (!exe || exe === '.exe') { send('status', '没抓到窗口, 把鼠标移到目标窗口上再松开'); return; }
-      if (manualAssign[exe]) { send('status', exe + ' 已经分配过了'); return; }
+      if (exe.toLowerCase() === path.basename(process.execPath).toLowerCase()) { send('status', '拖到的是本软件自己, 没分配。按住按钮拖到目标软件窗口上再松开'); return; }
+      if (manualAssign[exe] || procAssign.has(exe)) { send('status', exe + ' 已经分配过了, 先在表格里断开再重新拖'); return; }
       const item = pickFromPool('家宽优先');
       if (!item) { send('status', '池子里没有能用的空闲IP'); return; }
       manualAssign[exe] = item;
       routeOverrides[exe] = item.name;
       if (!globalOn) toggleGlobal('家宽优先', '全局分配');
-      send('window-opened', { no: exe, node: item.name, kind: item.kind, delay: item.latency });
-      send('status', `已抓到窗口「${title || exe}」(${exe}), 分配IP: ${item.name}`);
+      send('window-opened', { no: exe, node: item.label || item.name, kind: item.kind, delay: item.latency });
+      send('status', `已抓到窗口「${title || exe}」(${exe}), 分配IP: ${item.label || item.name}`);
       if (globalOn) { writeGlobalCfg(); reloadCore(); }
     });
 }
 function disconnect(name) {
-  const item = manualAssign[name];
-  if (item) { item.state = 'free'; delete manualAssign[name]; }
+  const item = manualAssign[name] || procAssign.get(name);
+  if (item) item.state = 'free';
+  delete manualAssign[name];
+  procAssign.delete(name);
   delete routeOverrides[name];
   send('window-closed', { no: name });
   send('status', name + ' 已手动断开, IP释放回池子');
@@ -248,9 +274,12 @@ function setRoute(name, route) {
   const exe = name.endsWith('.exe') ? name : null;
   if (!exe) { send('status', '窗口类行不能单独设路由, 软件进程行可以'); return; }
   if (route === '国内直连') routeOverrides[exe] = 'DIRECT';
-  else delete routeOverrides[exe];
+  else {
+    const item = manualAssign[exe] || procAssign.get(exe);
+    if (item) routeOverrides[exe] = item.name; else delete routeOverrides[exe];
+  }
   send('status', `${exe} 已设为${route}, 重载配置中...`);
-  if (globalOn) { globalOn = false; toggleGlobal('家宽优先', currentRoute); }
+  if (globalOn) { writeGlobalCfg(); reloadCore(); }
 }
 let currentRoute = '全局分配';
 function find360() {
@@ -286,13 +315,14 @@ function watchExtWindows() {
           if (stdout.includes(w.profile)) return true;
           w.item.state = 'free';
           send('window-closed', { no: w.label });
-          send('status', `${w.label} 已关闭, IP(${w.item.name})释放回池子`);
+          send('status', `${w.label} 已关闭, IP(${w.item.label || w.item.name})释放回池子`);
           return false;
         });
       });
   }, 4000);
 }
 function openChrome(mode) {
+  if (!globalOn) { send('status', '先添加订阅并测速, 全局开启后才能开谷歌窗口(每窗口端口在全局配置里)'); return; }
   const exe = findChrome();
   if (!exe) { send('status', '没找到谷歌浏览器, 请确认已安装'); return; }
   const item = pickFromPool(mode || '家宽优先');
@@ -308,8 +338,8 @@ function openChrome(mode) {
   ], { detached: true, windowsHide: false });
   child.unref();
   extWindows.push({ label: '谷歌窗口' + no, profile, item });
-  send('window-opened', { no: '谷歌窗口' + no, node: item.name, kind: item.kind, delay: item.latency });
-  send('status', `谷歌窗口${no} 已打开, 分配IP: ${item.name}`);
+  send('window-opened', { no: '谷歌窗口' + no, node: item.label || item.name, kind: item.kind, delay: item.latency });
+  send('status', `谷歌窗口${no} 已打开, 分配IP: ${item.label || item.name}`);
 }
 function open360(mode) {
   const exe = find360();
@@ -328,7 +358,7 @@ function open360(mode) {
   child.unref();
   extWindows.push({ label: '360窗口' + no, profile, item });
   send('window-opened', { no: '360窗口' + no, node: item.name, kind: item.kind, delay: item.latency });
-  send('status', `360窗口${no} 已打开, 分配IP: ${item.name}`);
+  send('status', `360窗口${no} 已打开, 分配IP: ${item.label || item.name}`);
 }
 let knownProcs = new Set();
 let procAssign = new Map();  // exe名 -> pool item
@@ -348,21 +378,24 @@ function startProcessWatcher() {
           if (/^(chrome|360chrome|360se|msedge|firefox|BitBrowser|MuMu|QQ|WeChat|Telegram)\.exe$/i.test(name) && !procAssign.has(name)) {
             const item = pickFromPool('家宽优先');
             if (item) { procAssign.set(name, item); applyProcRule(name, item);
-              send('window-opened', { no: name, node: item.name, kind: item.kind, delay: item.latency });
-              send('status', `已打开软件 ${name} 分配IP: ${item.name}`); }
+              send('window-opened', { no: name, node: item.label || item.name, kind: item.kind, delay: item.latency });
+              send('status', `已打开软件 ${name} 分配IP: ${item.label || item.name}`); }
           }
         }
         return;
       }
+      const selfExe = path.basename(process.execPath).toLowerCase();
       for (const name of names) {
+        if (name.toLowerCase() === selfExe) continue;
+        if (/^(dllhost|svchost|conhost|RuntimeBroker|ApplicationFrameHost|SearchHost|StartMenuExperienceHost|SystemSettings|explorer|csrss|winlogon|dwm|fontdrvhost|sihost|taskhostw|ctfmon|smartscreen|SecurityHealthService|MsMpEng|WmiPrvSE|spoolsv|SearchIndexer|audiodg|lsass|services|wininit|Registry|Memory Compression)\.exe$/i.test(name)) continue;
         const group = name.replace(/(NxDevice|NxSVC|Helper|Service|Update|Tray|Launcher|Render|GPU|Utility|Broker|Host|Agent|Daemon|Worker|Child|Sub|Main|Core|Engine|Plugin|Extension|Monitor|Guard|Watch|Daemon)\.exe$/i, '');
         if (!knownProcs.has(name) && ![...procAssign.keys()].some((k) => k.startsWith(group))) {
           const item = pickFromPool('家宽优先');
           if (item) {
             procAssign.set(name, item);
             applyProcRule(name, item);
-            send('window-opened', { no: name, node: item.name, kind: item.kind, delay: item.latency });
-            send('status', `新软件 ${name} 已分配IP: ${item.name}`);
+            send('window-opened', { no: name, node: item.label || item.name, kind: item.kind, delay: item.latency });
+            send('status', `新软件 ${name} 已分配IP: ${item.label || item.name}`);
           }
         }
       }
@@ -370,9 +403,10 @@ function startProcessWatcher() {
         if (!names.has(name)) {
           item.state = 'free';
           procAssign.delete(name);
+          delete manualAssign[name];
           delete routeOverrides[name]; writeGlobalCfg(); reloadCore();
           send('window-closed', { no: name });
-          send('status', `${name} 已关闭, IP(${item.name})释放回池子`);
+          send('status', `${name} 已关闭, IP(${item.label || item.name})释放回池子`);
         }
       }
       knownProcs = names;
@@ -391,6 +425,7 @@ function writeGlobalCfg(mode) {
   else if (globalMode === '只用机房') chosen = dc;
   else if (globalMode === '全部') chosen = alive;
   else chosen = res.length ? res : dc;
+  if (!chosen.length && alive.length) { chosen = alive; send('status', '所选类型没有可用节点(机场节点全按机房算), 已改用全部可用节点'); }
   const group = 'proxy-groups:\n  - name: POOL\n    type: load-balance\n    strategy: round-robin\n' +
     '    url: http://www.gstatic.com/generate_204\n    interval: 60\n    proxies:\n' +
     chosen.map((p) => `      - "${p.name}"`).join('\n') + '\n';
@@ -402,7 +437,7 @@ function writeGlobalCfg(mode) {
       `  - name: in-${p.port}\n    type: mixed\n    port: ${p.port}\n    listen: 127.0.0.1\n    proxy: "${p.name}"`).join('\n') + '\n' +
     'proxies:\n' + proxiesBlock + group +
     'rules:\n' +
-    Object.entries(routeOverrides).map(([exe, target]) => `  - PROCESS-NAME,${exe},"${target}"\n`).join('') +
+    Object.entries(routeOverrides).map(([exe, target]) => '  - ' + JSON.stringify(`PROCESS-NAME,${exe},${target}`) + '\n').join('') +
     (currentRoute === '国内直连' ? '  - GEOIP,CN,DIRECT\n  - MATCH,POOL\n' : '  - MATCH,POOL\n');
   fs.writeFileSync(configPath(), cfg);
   return chosen;
@@ -410,8 +445,11 @@ function writeGlobalCfg(mode) {
 function reloadCore() {
   const data = JSON.stringify({ path: configPath() });
   const req = http.request({ host: '127.0.0.1', port: 19090, path: '/configs?force=true', method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, (res) => { res.resume(); });
-  req.on('error', () => {});
+    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, (res) => {
+      let d = ''; res.on('data', (c) => d += c);
+      res.on('end', () => { if (res.statusCode >= 300) send('status', '配置热重载失败(' + res.statusCode + '): ' + d.slice(0, 160)); });
+    });
+  req.on('error', (e) => send('status', '配置热重载失败, 内核没响应: ' + e.message));
   req.end(data);
 }
 function applyProcRule(name, item) {
@@ -429,8 +467,9 @@ function toggleGlobal(mode, route) {
     if (core) core.kill();
     core = spawn(corePath(), ['-d', path.dirname(configPath()), '-f', configPath()], { windowsHide: true });
     core.stderr.on('data', (d) => { const t = d.toString().trim(); if (/error|fail|tun/i.test(t)) send('status', '内核报错: ' + t.slice(0, 200)); });
-    core.on('exit', (code) => { if (globalOn) send('status', '内核已退出 code=' + code + ', 全局没生效'); });
+    core.on('exit', (code) => { if (globalOn) { globalOn = false; send('global-state', false); send('status', '内核已退出 code=' + code + ', 全局没生效'); } });
     globalOn = true;
+    knownProcs = new Set();  // 重新识别已打开的软件
     send('global-state', true);
     send('status', `全局模式已开启(${route || '全局分配'}): 游戏/软件新连接自动轮换分配 ${chosen.length} 个IP(需管理员运行)`);
     setTimeout(() => {
@@ -468,6 +507,8 @@ app.whenReady().then(() => {
     send('status', '粘贴机场订阅链接, 点添加私有订阅拉取');
     startProcessWatcher();
     watchExtWindows();
+    setInterval(sendPoolTable, 3000);
+    try { const ex = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'),'extra-subs.json'),'utf8')); if (ex[0]) send('saved-sub', ex[ex.length-1]); } catch {}
   });
   ipcMain.on('open-window', (e, mode) => openWindow(mode));
   ipcMain.on('global-mode', (e, mode, route) => toggleGlobal(mode, route));
@@ -482,7 +523,7 @@ app.whenReady().then(() => {
     if (refreshTimer) clearInterval(refreshTimer);
     const m = parseInt(minutes, 10);
     if (m > 0) {
-      refreshTimer = setInterval(async () => { send('status', '定时重新拉取测试...'); await initPool('both'); testPool(); }, m * 60000);
+      refreshTimer = setInterval(async () => { send('status', '定时重新拉取测试...'); await initPool('priv'); testPool(); }, m * 60000);
       send('status', `已设置每 ${m} 分钟自动重新拉取测试`);
     } else send('status', '已取消定时重新拉取');
   });
@@ -496,6 +537,28 @@ app.whenReady().then(() => {
     initPool('priv');
   });
   ipcMain.on('disconnect', (e, name) => disconnect(name));
+  ipcMain.on('assign-node', (e, nodeName, owner) => {
+    const item = pool.find((p) => p.name === nodeName);
+    if (!item || !owner) return;
+    for (const [k, v] of [...procAssign]) if (v === item && k !== owner) { procAssign.delete(k); delete routeOverrides[k]; }
+    for (const k in manualAssign) if (manualAssign[k] === item && k !== owner) { delete manualAssign[k]; delete routeOverrides[k]; }
+    const old = procAssign.get(owner) || manualAssign[owner];
+    if (old && old !== item) old.state = 'free';
+    item.state = 'used';
+    procAssign.set(owner, item); manualAssign[owner] = item;
+    routeOverrides[owner] = item.name;
+    if (globalOn) { writeGlobalCfg(); reloadCore(); }
+    send('status', `${owner} 已手动改为IP: ${item.name}` + (globalOn ? '' : ' (全局未开, 开启后生效)'));
+    sendPoolTable();
+  });
+  ipcMain.on('set-owner-route', (e, owner, route) => {
+    if (!owner) return;
+    if (route === '国内直连') routeOverrides[owner] = 'DIRECT';
+    else { const it = procAssign.get(owner) || manualAssign[owner]; if (it) routeOverrides[owner] = it.name; }
+    if (globalOn) { writeGlobalCfg(); reloadCore(); }
+    send('status', `${owner} 路由已设为${route}`);
+    sendPoolTable();
+  });
 });
 app.on('window-all-closed', () => {
   if (core) core.kill();
