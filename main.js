@@ -274,20 +274,25 @@ function scanMuMu() {
     const pids = (stdout || '').trim().split('\n').map((s) => s.trim()).filter(Boolean);
     if (!pids.length) { mumuScanning = false; return; }
     // 逐个探测ADB端口, 哪个端口通就是哪个实例在运行
-    let idx = 0;
+    let idx = 0; let verified = 0;
     const probe = () => {
       if (idx > 7) { mumuScanning = false; sendPoolTable(); return; }
       const cur = idx; idx += 1;
       const port = 16384 + cur * 32;
       adbCmd(['connect', '127.0.0.1:' + port], (e, out) => {
         const ok = /connected to/i.test(out || '') && !/cannot|failed|refused/i.test(out || '');
-        if (ok && !mumuAssign.has(cur)) {
-          const item = pickFromPool('全部');
-          if (item) assignMuMu(cur, pids[cur] || pids[pids.length - 1], item);
-        } else if (ok && mumuAssign.has(cur) && !mumuAssign.get(cur).pid) {
-          mumuAssign.get(cur).pid = pids[cur] || '';
-        }
-        probe();
+        if (!ok) { probe(); return; }
+        adbCmd(['-s', '127.0.0.1:' + port, 'shell', 'echo', 'ok'], (e2, out2) => {
+          if (/ok/.test(out2 || '')) {
+            const pid = pids[verified] || '';
+            verified += 1;
+            if (!mumuAssign.has(cur)) {
+              const item = pickFromPool('全部');
+              if (item) assignMuMu(cur, pid, item);
+            } else if (pid) mumuAssign.get(cur).pid = pid;
+          }
+          probe();
+        });
       });
     };
     probe();
@@ -486,7 +491,7 @@ function startProcessWatcher() {
   const { exec } = require('child_process');
   setInterval(() => {
     if (!globalOn) return;
-    const ps = "Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { $_.ProcessName + '.exe|' + $_.Id + '|' + $_.MainWindowTitle }";
+    const ps = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { $_.ProcessName + '.exe|' + $_.Id + '|' + $_.MainWindowTitle }";
     exec(`powershell -NoProfile -Command "${ps}"`, { windowsHide: true }, (err, stdout) => {
       if (err || !globalOn) return;
       const wins = [];
@@ -500,8 +505,8 @@ function startProcessWatcher() {
       for (const w of wins) {
         if (w.name.toLowerCase() === selfExe) continue;
         if (/MuMu/i.test(w.name)) continue;
-        if (/(webview|zip|powershell|conhost|dllhost|svchost|RuntimeBroker|ApplicationFrameHost|SearchHost|TextInputHost|SystemSettings|explorer|smartscreen|SecurityHealth|MsMpEng|ctfmon|sihost|taskhostw)/i.test(w.name)) continue;
-        ownerTitle[w.name] = w.title;
+        if (/(webview|zip|powershell|conhost|dllhost|svchost|RuntimeBroker|ApplicationFrameHost|SearchHost|TextInputHost|SystemSettings|explorer|smartscreen|SecurityHealth|MsMpEng|ctfmon|sihost|taskhostw|overlay|nvcontainer)/i.test(w.name)) continue;
+        ownerTitle[w.name] = w.title.slice(0, 30);
         if (!procAssign.has(w.name)) {
           const item = pickFromPool('全部');
           if (item) {
