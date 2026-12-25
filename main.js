@@ -353,7 +353,8 @@ Write-Output ($proc.ProcessName + ".exe|" + $pid2 + "|" + $sb.ToString())
       if (/MuMu/i.test(exe)) {
         // 句柄拿到PID, 对上是哪个MuMu实例; 对不上就分给还没分配的实例
         let idx = -1;
-        for (const [i, v] of mumuAssign) if (String(v.pid) === String(pid)) idx = i;
+        const tm = (title || '').match(/(\d+)\s*$/); if (tm) idx = parseInt(tm[1], 10);
+        if (idx < 0 || idx > 7) { idx = -1; for (const [i, v] of mumuAssign) if (String(v.pid) === String(pid)) idx = i; }
         if (idx < 0) { for (let i = 0; i < 8; i++) if (!mumuAssign.has(i)) { idx = i; break; } }
         if (idx < 0) { item.state = 'free'; send('status', 'MuMu实例都已分配, 在表格里手动切换或断开'); return; }
         assignMuMu(idx, pid, item);
