@@ -137,7 +137,7 @@ async function testPool() {
     const alive = pool.filter((p) => p.latency && p.kind !== '未知');
     alive.sort((a, b) => a.latency - b.latency);
     pool = alive.concat(pool.filter((p) => !p.latency));
-    send('status', `延迟测试完成: ${total} 个IP里 ${alive.length} 个能用。` + (globalOn ? '全局保持开启, 热重载新池子' : '点「开启全局模式」手动开启'));
+    send('status', `延迟测试完成: ${total} 个IP里 ${alive.length} 个能用。` + (globalOn ? '分配保持开启, 热重载新池子' : '点「启动分配」手动开启'));
     if (globalOn) { writeGlobalCfg(); reloadCore(); }
     sendPoolTable();
     send('pool', `可用 ${alive.length} 个 (家宽 ${alive.filter(p=>p.kind==='家宽').length} / 机房 ${alive.filter(p=>p.kind==='机房').length})`);
@@ -147,11 +147,12 @@ async function testPool() {
 }
 
 let ownerPid = {};  // ownerKey -> pid
+let ownerTitle = {};  // ownerKey -> 窗口标题
 let mumuAssign = new Map();  // 实例序号 -> {item, pid, adbPort, route}
 function ownerOf(p) {
-  for (const [idx, v] of mumuAssign) if (v.item === p) return { key: 'MuMu#' + idx, label: 'MuMu实例' + idx, pid: v.pid || '', route: v.route || '全局分配' };
-  for (const [k, v] of procAssign) if (v === p) return { key: k, label: k, pid: ownerPid[k] || '', route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '全局分配' };
-  for (const k in manualAssign) if (manualAssign[k] === p) return { key: k, label: k, pid: ownerPid[k] || '', route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '全局分配' };
+  for (const [idx, v] of mumuAssign) if (v.item === p) return { key: 'MuMu#' + idx, label: 'MuMu实例' + idx, pid: v.pid || '', route: v.route || '分配IP' };
+  for (const [k, v] of procAssign) if (v === p) return { key: k, label: ownerTitle[k] ? ownerTitle[k] + ' (' + k + ')' : k, pid: ownerPid[k] || '', route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '分配IP' };
+  for (const k in manualAssign) if (manualAssign[k] === p) return { key: k, label: ownerTitle[k] ? ownerTitle[k] + ' (' + k + ')' : k, pid: ownerPid[k] || '', route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '分配IP' };
   return null;
 }
 function sendPoolTable() {
@@ -159,9 +160,10 @@ function sendPoolTable() {
     const o = ownerOf(p);
     return { name: p.name, delay: p.latency, owner: o ? o.label : '', ownerKey: o ? o.key : '', pid: o ? o.pid : '', route: o ? o.route : '' };
   });
+  rows.sort((a, b) => (b.owner ? 1 : 0) - (a.owner ? 1 : 0) || a.delay - b.delay);
   const owners = [];
   for (const [idx, v] of mumuAssign) owners.push({ key: 'MuMu#' + idx, label: 'MuMu实例' + idx, pid: v.pid || '' });
-  for (const k of new Set([...procAssign.keys(), ...Object.keys(manualAssign)])) owners.push({ key: k, label: k, pid: ownerPid[k] || '' });
+  for (const k of new Set([...procAssign.keys(), ...Object.keys(manualAssign)])) owners.push({ key: k, label: ownerTitle[k] ? ownerTitle[k] + ' (' + k + ')' : k, pid: ownerPid[k] || '' });
   send('pool-table', { rows, owners });
 }
 let lastRegion = '';
@@ -257,7 +259,7 @@ function assignMuMu(idx, pid, item) {
   const old = mumuAssign.get(idx);
   if (old && old.item && old.item !== item) old.item.state = 'free';
   item.state = 'used';
-  mumuAssign.set(idx, { item, pid: pid || (old && old.pid) || '', adbPort: 16384 + idx * 32, route: '全局分配' });
+  mumuAssign.set(idx, { item, pid: pid || (old && old.pid) || '', adbPort: 16384 + idx * 32, route: '分配IP' });
   setMuMuProxy(idx, item);
   sendPoolTable();
 }
@@ -342,7 +344,7 @@ Write-Output ($proc.ProcessName + ".exe|" + $pid2 + "|" + $sb.ToString())
       if (exe.toLowerCase() === path.basename(process.execPath).toLowerCase()) { send('status', '点到的是本软件自己, 没分配。点按钮后去点目标软件窗口'); return; }
       const item = pickFromPool('全部');
       if (!item) { send('status', '池子里没有能用的空闲IP, 先测速'); return; }
-      if (!globalOn) toggleGlobal('全部', '全局分配');
+      if (!globalOn) { item.state = 'free'; send('status', '先点「启动分配」, 再点选窗口'); return; }
       if (/MuMu/i.test(exe)) {
         // 句柄拿到PID, 对上是哪个MuMu实例; 对不上就分给还没分配的实例
         let idx = -1;
@@ -358,6 +360,7 @@ Write-Output ($proc.ProcessName + ".exe|" + $pid2 + "|" + $sb.ToString())
       manualAssign[exe] = item;
       procAssign.set(exe, item);
       ownerPid[exe] = pid;
+      if (title) ownerTitle[exe] = title;
       routeOverrides[exe] = item.name;
       send('window-opened', { no: exe, node: item.label || item.name, kind: item.kind, delay: item.latency });
       send('status', `已抓到窗口「${title || exe}」(${exe} 进程ID ${pid}), 分配IP: ${item.label || item.name}`);
@@ -398,7 +401,7 @@ function setRoute(name, route) {
   send('status', `${exe} 已设为${route}, 重载配置中...`);
   if (globalOn) { writeGlobalCfg(); reloadCore(); }
 }
-let currentRoute = '全局分配';
+let currentRoute = '分配IP';
 function find360() {
   const fs2 = require('fs');
   const candidates = [
@@ -439,7 +442,7 @@ function watchExtWindows() {
   }, 4000);
 }
 function openChrome(mode) {
-  if (!globalOn) { send('status', '先添加订阅并测速, 全局开启后才能开谷歌窗口(每窗口端口在全局配置里)'); return; }
+  if (!globalOn) { send('status', '先添加订阅并测速, 启动分配后才能开谷歌窗口'); return; }
   const exe = findChrome();
   if (!exe) { send('status', '没找到谷歌浏览器, 请确认已安装'); return; }
   const item = pickFromPool(mode || '家宽优先');
@@ -482,62 +485,43 @@ let procAssign = new Map();  // exe名 -> pool item
 function startProcessWatcher() {
   const { exec } = require('child_process');
   setInterval(() => {
-    exec('tasklist /fo csv /nh', { windowsHide: true }, (err, stdout) => {
+    if (!globalOn) return;
+    const ps = "Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object { $_.ProcessName + '.exe|' + $_.Id + '|' + $_.MainWindowTitle }";
+    exec(`powershell -NoProfile -Command "${ps}"`, { windowsHide: true }, (err, stdout) => {
       if (err || !globalOn) return;
-      const names = new Set();
-      const pidOf = {};
-      for (const line of stdout.split('\n')) {
-        const m = line.match(/^"([^"]+\.exe)","(\d+)"/i);
-        if (m) { names.add(m[1]); if (!pidOf[m[1]]) pidOf[m[1]] = m[2]; }
+      const wins = [];
+      for (const line of (stdout || '').split('\n')) {
+        const parts = line.trim().split('|');
+        if (parts.length >= 3 && parts[0].endsWith('.exe')) wins.push({ name: parts[0], pid: parts[1], title: parts.slice(2).join('|') });
       }
+      const names = new Set(wins.map((w) => w.name));
       scanMuMu();
-      if (knownProcs.size === 0) {
-        knownProcs = names;
-        for (const name of names) {
-          if (/MuMu/i.test(name)) continue;
-          if (/(chrome|360|msedge|firefox|BitBrowser|QQ|WeChat|Telegram|brave|opera)/i.test(name) && !procAssign.has(name)) {
-            const item = pickFromPool('全部');
-            if (item) { procAssign.set(name, item); ownerPid[name] = pidOf[name]; applyProcRule(name, item);
-              send('window-opened', { no: name, node: item.label || item.name, kind: item.kind, delay: item.latency });
-              send('status', `已打开软件 ${name} (进程ID ${pidOf[name]}) 分配IP: ${item.label || item.name}`); }
-          }
-        }
-        return;
-      }
-      for (const name of names) {
-        if (procAssign.has(name) && pidOf[name]) ownerPid[name] = pidOf[name];
-        if (/MuMu/i.test(name)) continue;
-        if (/(chrome|360|msedge|firefox|BitBrowser|QQ|WeChat|Telegram|brave|opera)/i.test(name) && !procAssign.has(name) && knownProcs.has(name)) {
-          const item = pickFromPool('全部');
-          if (item) { procAssign.set(name, item); ownerPid[name] = pidOf[name]; applyProcRule(name, item);
-            send('status', `已打开软件 ${name} (进程ID ${pidOf[name]}) 分配IP: ${item.label || item.name}`); }
-        }
-      }
       const selfExe = path.basename(process.execPath).toLowerCase();
-      for (const name of names) {
-        if (name.toLowerCase() === selfExe) continue;
-        if (/^(dllhost|svchost|conhost|RuntimeBroker|ApplicationFrameHost|SearchHost|StartMenuExperienceHost|SystemSettings|explorer|csrss|winlogon|dwm|fontdrvhost|sihost|taskhostw|ctfmon|smartscreen|SecurityHealthService|MsMpEng|WmiPrvSE|spoolsv|SearchIndexer|audiodg|lsass|services|wininit|Registry|Memory Compression)\.exe$/i.test(name)) continue;
-        if (/MuMu/i.test(name)) continue;
-        const group = name.replace(/(NxDevice|NxSVC|Helper|Service|Update|Tray|Launcher|Render|GPU|Utility|Broker|Host|Agent|Daemon|Worker|Child|Sub|Main|Core|Engine|Plugin|Extension|Monitor|Guard|Watch|Daemon)\.exe$/i, '');
-        if (!knownProcs.has(name) && ![...procAssign.keys()].some((k) => k.startsWith(group))) {
+      for (const w of wins) {
+        if (w.name.toLowerCase() === selfExe) continue;
+        if (/MuMu/i.test(w.name)) continue;
+        if (/(webview|zip|powershell|conhost|dllhost|svchost|RuntimeBroker|ApplicationFrameHost|SearchHost|TextInputHost|SystemSettings|explorer|smartscreen|SecurityHealth|MsMpEng|ctfmon|sihost|taskhostw)/i.test(w.name)) continue;
+        ownerTitle[w.name] = w.title;
+        if (!procAssign.has(w.name)) {
           const item = pickFromPool('全部');
           if (item) {
-            procAssign.set(name, item);
-            ownerPid[name] = pidOf[name];
-            applyProcRule(name, item);
-            send('window-opened', { no: name, node: item.label || item.name, kind: item.kind, delay: item.latency });
-            send('status', `新软件 ${name} 已分配IP: ${item.label || item.name}`);
+            procAssign.set(w.name, item);
+            ownerPid[w.name] = w.pid;
+            applyProcRule(w.name, item);
+            send('status', `窗口「${w.title}」(${w.name} 进程ID ${w.pid}) 随机分配IP: ${item.name}`);
+            sendPoolTable();
           }
-        }
+        } else if (!ownerPid[w.name]) ownerPid[w.name] = w.pid;
       }
       for (const [name, item] of [...procAssign]) {
         if (!names.has(name)) {
           item.state = 'free';
           procAssign.delete(name);
           delete manualAssign[name];
-          delete routeOverrides[name]; writeGlobalCfg(); reloadCore();
-          send('window-closed', { no: name });
-          send('status', `${name} 已关闭, IP(${item.label || item.name})释放回池子`);
+          delete routeOverrides[name]; delete ownerPid[name]; delete ownerTitle[name];
+          writeGlobalCfg(); reloadCore();
+          send('status', `${name} 已关闭, IP(${item.name})释放回池子`);
+          sendPoolTable();
         }
       }
       knownProcs = names;
@@ -569,7 +553,7 @@ function writeGlobalCfg(mode) {
     'proxies:\n' + proxiesBlock + group +
     'rules:\n' +
     Object.entries(routeOverrides).map(([exe, target]) => '  - ' + JSON.stringify(`PROCESS-NAME,${exe},${target}`) + '\n').join('') +
-    (currentRoute === '国内直连' ? '  - GEOIP,CN,DIRECT\n  - MATCH,POOL\n' : '  - MATCH,POOL\n');
+    '  - MATCH,DIRECT\n';
   fs.writeFileSync(configPath(), cfg);
   return chosen;
 }
@@ -588,32 +572,48 @@ function applyProcRule(name, item) {
   writeGlobalCfg();
   reloadCore();
 }
+let failoverTimer = null;
+function startFailover() {
+  if (failoverTimer) return;
+  failoverTimer = setInterval(async () => {
+    if (!globalOn) return;
+    const assigned = [];
+    for (const [k, v] of procAssign) assigned.push({ key: k, item: v });
+    for (const [idx, v] of mumuAssign) assigned.push({ key: 'MuMu#' + idx, item: v.item, idx });
+    for (const a of assigned) {
+      if (!a.item) continue;
+      const d = await delayOf(a.item);
+      if (d) { a.item.latency = d; continue; }
+      const next = pickFromPool('全部');
+      if (!next) { send('status', a.key + ' 的IP失效了, 池子里没有空闲IP可换'); continue; }
+      a.item.latency = null; a.item.state = 'free';
+      if (a.key.startsWith('MuMu#')) assignMuMu(a.idx, (mumuAssign.get(a.idx) || {}).pid, next);
+      else { procAssign.set(a.key, next); manualAssign[a.key] = next; routeOverrides[a.key] = next.name; writeGlobalCfg(); reloadCore(); }
+      send('status', `${a.key} 的IP失效, 已无感换成 ${next.name}`);
+      sendPoolTable();
+    }
+  }, 30000);
+}
 function toggleGlobal(mode, route) {
   if (route) currentRoute = route;
   const alive = pool.filter((p) => p.latency && p.kind !== '未知');
-  if (!alive.length) { send('status', '等延迟测试完成再开全局模式'); return; }
+  if (!alive.length) { send('status', '等延迟测试完成再启动分配'); return; }
   if (!globalOn) {
     const chosen = writeGlobalCfg(mode);
-    if (!isAdmin()) { send('status', '全局模式没生效: 不是管理员运行。关掉软件, 右键图标选「以管理员身份运行」'); return; }
+    if (!isAdmin()) { send('status', '分配没生效: 不是管理员运行。关掉软件, 右键图标选「以管理员身份运行」'); return; }
     if (core) core.kill();
     core = spawn(corePath(), ['-d', path.dirname(configPath()), '-f', configPath()], { windowsHide: true });
     core.stderr.on('data', (d) => { const t = d.toString().trim(); if (/error|fail|tun/i.test(t)) send('status', '内核报错: ' + t.slice(0, 200)); });
-    core.on('exit', (code) => { if (globalOn) { globalOn = false; send('global-state', false); send('status', '内核已退出 code=' + code + ', 全局没生效'); } });
+    core.on('exit', (code) => { if (globalOn) { globalOn = false; send('global-state', false); send('status', '内核已退出 code=' + code + ', 分配没生效'); } });
     globalOn = true;
     knownProcs = new Set();  // 重新识别已打开的软件
     send('global-state', true);
-    send('status', `全局模式已开启(${route || '全局分配'}): 游戏/软件新连接自动轮换分配 ${chosen.length} 个IP(需管理员运行)`);
-    setTimeout(() => {
-      require('https').get('https://api.ipify.org', (res) => {
-        let d = ''; res.on('data', (c) => d += c);
-        res.on('end', () => send('status', '全局出口IP检测: ' + d.trim() + ' (是国外IP说明全局生效, 是本机IP说明没生效, 检查管理员运行)'));
-      }).on('error', () => {});
-    }, 3000);
+    send('status', `分配已启动: 打开窗口随机分配IP, 没分配的软件直连不动`); startFailover();
   } else {
     if (core) core.kill();
     globalOn = false;
     send('global-state', false);
-    send('status', '全局模式已关闭, 网络恢复正常。窗口模式需重启软件重新测延迟');
+    send('status', '分配已停止, 所有窗口恢复直连');
   }
 }
 
@@ -632,8 +632,8 @@ app.whenReady().then(() => {
   controlWin.loadFile('index.html');
   controlWin.webContents.once('did-finish-load', () => {
     if (!isAdmin()) {
-      send('pool', '警告: 没用管理员身份运行, 全局分配不会生效! 关掉软件右键以管理员身份运行');
-      send('status', '警告: 没用管理员身份运行, 全局分配不会生效! 关掉软件, 右键以管理员身份运行');
+      send('pool', '警告: 没用管理员身份运行, 窗口分配不会生效! 关掉软件右键以管理员身份运行');
+      send('status', '警告: 没用管理员身份运行, 窗口分配不会生效! 关掉软件, 右键以管理员身份运行');
     }
     send('status', '粘贴机场订阅链接, 点添加私有订阅拉取');
     startProcessWatcher();
@@ -687,7 +687,7 @@ app.whenReady().then(() => {
     procAssign.set(owner, item); manualAssign[owner] = item;
     routeOverrides[owner] = item.name;
     if (globalOn) { writeGlobalCfg(); reloadCore(); }
-    send('status', `${owner} 已手动改为IP: ${item.name}` + (globalOn ? '' : ' (全局未开, 开启后生效)'));
+    send('status', `${owner} 已手动改为IP: ${item.name}` + (globalOn ? '' : ' (分配未启动, 启动后生效)'));
     sendPoolTable();
   });
   ipcMain.on('set-owner-route', (e, owner, route) => {
