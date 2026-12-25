@@ -35,14 +35,13 @@ jobs:
       - name: Install and build
         run: |
           npm install
-          npx electron-builder --win portable
+          npx electron-builder --win dir -c.win.signAndEditExecutable=false
 
       - name: Package
         shell: pwsh
         run: |
-          $exe = Get-ChildItem dist -Filter *.exe | Select-Object -First 1
-          Copy-Item $exe.FullName SingleIP.exe
-          Compress-Archive -Path SingleIP.exe -DestinationPath SingleIP.zip
+          Rename-Item dist/win-unpacked AirportIP
+          Compress-Archive -Path AirportIP -DestinationPath SingleIP.zip
 
       - name: Publish release
         shell: pwsh
@@ -50,4 +49,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag 2>$null
-          gh release create latest SingleIP.zip --title "SingleIP latest" --notes "单机单IP浏览器, 下载 SingleIP.zip 解压双击 SingleIP.exe"
+          gh release create latest SingleIP.zip --title "SingleIP latest" --notes "单机单IP浏览器, 下载 SingleIP.zip 解压后进 AirportIP 文件夹双击 SingleIP.exe（不要只拷 exe 出来，resources 里的内核要跟它在一起）"
