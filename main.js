@@ -330,8 +330,9 @@ public class W {
 }
 "@
 $p = New-Object W+POINT; $p.X = ${pt.x}; $p.Y = ${pt.y}
-$h = [W]::GetAncestor([W]::WindowFromPoint($p), 2)
-$pid2 = 0; [W]::GetWindowThreadProcessId($h, [ref]$pid2) | Out-Null
+$h0 = [W]::WindowFromPoint($p)
+$h = [W]::GetAncestor($h0, 2)
+$pid2 = 0; [W]::GetWindowThreadProcessId($h0, [ref]$pid2) | Out-Null
 $sb = New-Object System.Text.StringBuilder 512
 [W]::GetWindowText($h, $sb, 512) | Out-Null
 $proc = Get-Process -Id $pid2 -ErrorAction SilentlyContinue
