@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, session, screen, shell } = require('electron');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -15,16 +15,37 @@ let winCount = 0;
 let refreshTimer = null;
 
 function corePath() {
-  const p = app.isPackaged
-    ? path.join(process.resourcesPath, 'mihomo.exe')
-    : path.join(__dirname, 'mihomo.exe');
-  return p;
+  const cands = app.isPackaged
+    ? [path.join(process.resourcesPath, 'mihomo.exe'),
+       path.join(path.dirname(process.execPath), 'resources', 'mihomo.exe'),
+       path.join(path.dirname(process.execPath), 'mihomo.exe')]
+    : [path.join(__dirname, 'mihomo.exe')];
+  for (const p of cands) { try { if (fs.existsSync(p)) return p; } catch {} }
+  return cands[0];
+}
+function spawnCore() {
+  const p = corePath();
+  if (!fs.existsSync(p)) throw new Error('内核 mihomo.exe 不在: ' + p + ' (可能被杀毒软件删了, 请把整个 AirportIP 文件夹加白名单后重新解压)');
+  const c = spawn(p, ['-d', path.dirname(configPath()), '-f', configPath()], { windowsHide: true });
+  c.on('error', (e) => { send('status', '内核启动失败: ' + e.message); if (globalOn) { globalOn = false; send('global-state', false); } });
+  return c;
 }
 function configPath() {
   return path.join(app.getPath('userData'), 'config.yaml');
 }
+const statusLog = [];
 function send(channel, msg) {
+  if (channel === 'status') {
+    statusLog.push(new Date().toISOString() + ' ' + String(msg).replace(/https?:\/\/\S+/g, '[链接已剔除]'));
+    if (statusLog.length > 500) statusLog.shift();
+  }
   if (controlWin && !controlWin.isDestroyed()) controlWin.webContents.send(channel, msg);
+}
+function focusControl() {
+  if (controlWin && !controlWin.isDestroyed()) {
+    if (controlWin.isMinimized()) controlWin.restore();
+    controlWin.show(); controlWin.focus();
+  }
 }
 function fetchText(url, hops) {
   hops = hops || 0;
@@ -70,6 +91,8 @@ async function initPool(source) {
     if (core) { try { core.kill(); } catch {} core = null; }
     if (globalOn) { globalOn = false; send('global-state', false); }
     pool = []; routeOverrides = {}; manualAssign = {}; procAssign.clear(); knownProcs = new Set();
+    mumuAssign.clear();
+    for (const w of extWindows) { w.item = null; w.route = '国内直连'; }
     privBlock = ''; displayName = {};
     {
     // 本地私有订阅(只存本机, 不公开): 合并进池子
@@ -111,12 +134,13 @@ async function initPool(source) {
       'proxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [DIRECT]\nrules:\n  - MATCH,DIRECT\n';
     fs.mkdirSync(path.dirname(configPath()), { recursive: true });
     fs.writeFileSync(configPath(), cfg);
-    core = spawn(corePath(), ['-d', path.dirname(configPath()), '-f', configPath()],
-                 { windowsHide: true });
+    core = spawnCore();
     await new Promise((r) => setTimeout(r, 2000));
     send('status', `拉取完成: 共 ${pool.length} 个IP。点「开始测速」手动测延迟`);
+    return { ok: true, message: `拉取完成: 共 ${pool.length} 个IP` };
   } catch (e) {
     send('status', '出错: ' + e.message);
+    return { ok: false, message: '拉取失败: ' + e.message };
   }
 }
 
@@ -141,8 +165,10 @@ async function testPool() {
     if (globalOn) { writeGlobalCfg(); reloadCore(); }
     sendPoolTable();
     send('pool', `可用 ${alive.length} 个 (家宽 ${alive.filter(p=>p.kind==='家宽').length} / 机房 ${alive.filter(p=>p.kind==='机房').length})`);
+    return { ok: alive.length > 0, message: `测速完成: ${total} 个IP里 ${alive.length} 个能用` };
   } catch (e) {
     send('status', '出错: ' + e.message);
+    return { ok: false, message: '测速失败: ' + e.message };
   }
 }
 
@@ -150,6 +176,7 @@ let ownerPid = {};  // ownerKey -> pid
 let ownerTitle = {};  // ownerKey -> 窗口标题
 let mumuAssign = new Map();  // 实例序号 -> {item, pid, adbPort, route}
 function ownerOf(p) {
+  for (const w of extWindows) if (w.item === p) return { key: w.key, label: w.label, pid: '', route: w.route || '分配IP' };
   for (const [idx, v] of mumuAssign) if (v.item === p) return { key: 'MuMu#' + idx, label: 'MuMu实例' + idx, pid: v.pid || '', route: v.route || '分配IP' };
   for (const [k, v] of procAssign) if (v === p) return { key: k, label: ownerTitle[k] ? ownerTitle[k] + ' (' + k + ')' : k, pid: ownerPid[k] || '', route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '分配IP' };
   for (const k in manualAssign) if (manualAssign[k] === p) return { key: k, label: ownerTitle[k] ? ownerTitle[k] + ' (' + k + ')' : k, pid: ownerPid[k] || '', route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '分配IP' };
@@ -162,6 +189,7 @@ function sendPoolTable() {
   });
   rows.sort((a, b) => (b.owner ? 1 : 0) - (a.owner ? 1 : 0) || a.delay - b.delay);
   const owners = [];
+  for (const w of extWindows) owners.push({ key: w.key, label: w.label, pid: '' });
   for (const [idx, v] of mumuAssign) owners.push({ key: 'MuMu#' + idx, label: 'MuMu实例' + idx, pid: v.pid || '' });
   for (const k of new Set([...procAssign.keys(), ...Object.keys(manualAssign)])) owners.push({ key: k, label: ownerTitle[k] ? ownerTitle[k] + ' (' + k + ')' : k, pid: ownerPid[k] || '' });
   send('pool-table', { rows, owners });
@@ -376,6 +404,18 @@ Write-Output ($proc.ProcessName + ".exe|" + $pid2 + "|" + $sb.ToString())
     });
 }
 function disconnect(name) {
+  if (name.startsWith('Win#')) {
+    const w = extWindows.find((x) => x.key === name);
+    if (w) {
+      if (w.item) w.item.state = 'free';
+      w.item = null; w.route = '国内直连';
+      const done = () => send('status', `${w.label} 已断开, IP释放回池子, 窗口改为国内直连`);
+      if (globalOn) { writeGlobalCfg(); reloadCore().then(async (ok) => { if (ok) await closeConnections((m) => m.inboundName === 'in-win' + w.slot || Number(m.inboundPort) === w.port); done(); }); }
+      else done();
+    }
+    sendPoolTable();
+    return;
+  }
   if (name.startsWith('MuMu#')) {
     const idx = parseInt(name.slice(5), 10);
     const entry = mumuAssign.get(idx);
@@ -393,11 +433,17 @@ function disconnect(name) {
   delete routeOverrides[name];
   delete ownerPid[name];
   send('window-closed', { no: name });
-  send('status', name + ' 已手动断开, IP释放回池子');
-  if (globalOn) { writeGlobalCfg(); reloadCore(); }
+  if (globalOn) {
+    writeGlobalCfg();
+    reloadCore().then(async (ok) => {
+      if (ok) await closeConnections((m) => String(m.process || '').toLowerCase() === name.toLowerCase());
+      send('status', name + ' 已手动断开, IP释放回池子' + (ok ? ', 已有连接已断开' : ' (热重载失败, 旧连接可能还在)'));
+    });
+  } else send('status', name + ' 已手动断开, IP释放回池子');
   sendPoolTable();
 }  // 进程名 -> 'DIRECT' 或节点名
 function setRoute(name, route) {
+  if (name.startsWith('Win#') || name.startsWith('MuMu#')) { setOwnerRoute(name, route); return; }
   const exe = name.endsWith('.exe') ? name : null;
   if (!exe) { send('status', '窗口类行不能单独设路由, 软件进程行可以'); return; }
   if (route === '国内直连') routeOverrides[exe] = 'DIRECT';
@@ -405,8 +451,14 @@ function setRoute(name, route) {
     const item = manualAssign[exe] || procAssign.get(exe);
     if (item) routeOverrides[exe] = item.name; else delete routeOverrides[exe];
   }
+  if (!globalOn) { send('status', `${exe} 已设为${route} (分配未启动, 启动后生效)`); return; }
   send('status', `${exe} 已设为${route}, 重载配置中...`);
-  if (globalOn) { writeGlobalCfg(); reloadCore(); }
+  writeGlobalCfg();
+  reloadCore().then(async (ok) => {
+    if (ok) await closeConnections((m) => String(m.process || '').toLowerCase() === exe.toLowerCase());
+    send('status', ok ? `${exe} 路由已生效: ${route}, 已有连接已断开, 刷新页面走新路由` : `${exe} 路由热重载失败, 没生效, 看上一条报错`);
+    sendPoolTable();
+  });
 }
 let currentRoute = '分配IP';
 function find360() {
@@ -430,7 +482,7 @@ function findChrome() {
   ];
   return candidates.find((c) => fs2.existsSync(c)) || null;
 }
-let extWindows = [];  // {label, profile, item}
+let extWindows = [];  // 独立窗口 {key:'Win#槽位', slot, label, profile, port, item, route}
 function watchExtWindows() {
   const { exec } = require('child_process');
   setInterval(() => {
@@ -438,54 +490,125 @@ function watchExtWindows() {
     exec('powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine"',
       { windowsHide: true, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
         if (err) return;
+        let changed = false;
         extWindows = extWindows.filter((w) => {
           if (stdout.includes(w.profile)) return true;
-          w.item.state = 'free';
+          if (w.item) w.item.state = 'free';
+          changed = true;
           send('window-closed', { no: w.label });
-          send('status', `${w.label} 已关闭, IP(${w.item.label || w.item.name})释放回池子`);
+          send('status', `${w.label} 已关闭, IP释放回池子, 槽位${w.slot}回收(登录态保留)`);
           return false;
         });
+        if (changed) { if (globalOn) { writeGlobalCfg(); reloadCore(); } sendPoolTable(); }
       });
   }, 4000);
 }
-function openChrome(mode) {
-  if (!globalOn) { send('status', '先添加订阅并测速, 启动分配后才能开谷歌窗口'); return; }
+const WIN_PORT_BASE = 31000;
+async function openIndependentWindow() {
+  if (!globalOn) {
+    focusControl();
+    send('status', '分配还没启动, 独立窗口没开。先拉取节点、测速、点「启动分配」, 再双击桌面快捷方式');
+    return { ok: false, message: '分配还没启动, 独立窗口没开' };
+  }
   const exe = findChrome();
-  if (!exe) { send('status', '没找到谷歌浏览器, 请确认已安装'); return; }
-  const item = pickFromPool(mode || '家宽优先');
-  if (!item) { send('status', '池子里没有能用的空闲IP, 等延迟测试完成'); return; }
-  winCount += 1;
-  const no = winCount;
-  const profile = path.join(app.getPath('userData'), 'chrome-profiles', 'win' + no + '-' + item.port);
+  if (!exe) { focusControl(); send('status', '没找到谷歌浏览器, 请确认已安装'); return { ok: false, message: '没找到谷歌浏览器' }; }
+  const item = pickFromPool('全部');
+  if (!item) { focusControl(); send('status', '池子里没有能用的空闲IP, 先测速或关掉几个窗口'); return { ok: false, message: '池子里没有能用的空闲IP' }; }
+  let slot = 1;
+  while (extWindows.some((w) => w.slot === slot)) slot += 1;
+  const profile = path.join(app.getPath('userData'), 'chrome-profiles', 'slot' + slot);
   fs.mkdirSync(profile, { recursive: true });
+  const w = { key: 'Win#' + slot, slot, label: '独立窗口' + slot, profile, port: WIN_PORT_BASE + slot, item, route: '分配IP' };
+  extWindows.push(w);  // 先占槽位, 防连点双击抢同一个槽
+  writeGlobalCfg();
+  const ok = await reloadCore();
+  if (!ok) {
+    extWindows = extWindows.filter((x) => x !== w);
+    item.state = 'free';
+    focusControl();
+    send('status', '独立窗口没开: 内核热重载失败, 端口没绑上, 看上一条报错');
+    sendPoolTable();
+    return { ok: false, message: '独立窗口没开: 内核热重载失败' };
+  }
   const child = spawn(exe, [
     '--user-data-dir=' + profile,
-    '--proxy-server=socks5://127.0.0.1:' + item.port,
+    '--proxy-server=socks5://127.0.0.1:' + w.port,
     '--no-first-run', '--no-default-browser-check', 'https://ip138.com',
   ], { detached: true, windowsHide: false });
   child.unref();
-  extWindows.push({ label: '谷歌窗口' + no, profile, item });
-  send('window-opened', { no: '谷歌窗口' + no, node: item.label || item.name, kind: item.kind, delay: item.latency });
-  send('status', `谷歌窗口${no} 已打开, 分配IP: ${item.label || item.name}`);
+  send('window-opened', { no: w.label, node: item.label || item.name, kind: item.kind, delay: item.latency });
+  send('status', `${w.label} 已打开, 分配IP: ${item.name} (专属端口 ${w.port}, 窗口内标签共用)`);
+  sendPoolTable();
+  return { ok: true, message: `${w.label} 已打开, 节点 ${item.name}, 端口 ${w.port}` };
 }
-function open360(mode) {
-  const exe = find360();
-  if (!exe) { send('status', '没找到360浏览器, 请确认已安装'); return; }
-  const item = pickFromPool(mode || '家宽优先');
-  if (!item) { send('status', '池子里没有能用的空闲IP, 等延迟测试完成'); return; }
-  winCount += 1;
-  const no = winCount;
-  const profile = path.join(app.getPath('userData'), '360-profiles', 'win' + no + '-' + item.port);
-  fs.mkdirSync(profile, { recursive: true });
-  const child = spawn(exe, [
-    '--user-data-dir=' + profile,
-    '--proxy-server=socks5://127.0.0.1:' + item.port,
-    '--no-first-run', 'https://ip138.com',
-  ], { detached: true, windowsHide: false });
-  child.unref();
-  extWindows.push({ label: '360窗口' + no, profile, item });
-  send('window-opened', { no: '360窗口' + no, node: item.name, kind: item.kind, delay: item.latency });
-  send('status', `360窗口${no} 已打开, 分配IP: ${item.label || item.name}`);
+function exePath() {
+  return process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+}
+function createShortcut() {
+  return new Promise((resolve) => {
+  const { execFile } = require('child_process');
+  const desktop = app.getPath('desktop');
+  const lnk = path.join(desktop, '独立窗口.lnk');
+  const target = exePath();
+  const chrome = findChrome();
+  const icon = chrome || target;
+  const esc = (t) => String(t).replace(/'/g, "''");
+  const ps = [
+    "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('" + esc(lnk) + "')",
+    "$s.TargetPath = '" + esc(target) + "'",
+    "$s.Arguments = '--open-window'",
+    "$s.WorkingDirectory = '" + esc(path.dirname(target)) + "'",
+    "$s.IconLocation = '" + esc(icon) + ",0'",
+    "$s.Description = '双击打开一个独立IP的Chrome窗口'",
+    "$s.Save()",
+    // 置管理员运行标志, 让快捷方式和已提权的AirportIP同权限, 单实例转发才通
+    "$b = [IO.File]::ReadAllBytes('" + esc(lnk) + "'); $b[0x15] = $b[0x15] -bor 0x20; [IO.File]::WriteAllBytes('" + esc(lnk) + "', $b)",
+    "Write-Output 'ok'",
+  ].join('; ');
+  execFile('powershell', ['-NoProfile', '-Command', ps], { windowsHide: true }, (err, stdout, stderr) => {
+    if (err || !/ok/.test(stdout || '')) {
+      const msg = '桌面快捷方式生成失败: ' + String(stderr || (err && err.message) || stdout).slice(0, 160);
+      send('status', msg);
+      resolve({ ok: false, message: msg });
+      return;
+    }
+    send('status', '桌面快捷方式「独立窗口」已生成。启动分配后双击它, 每双击一次开一个不同IP的Chrome窗口');
+    resolve({ ok: true, message: '桌面快捷方式「独立窗口」已生成' });
+  });
+  });
+}
+function exportLog() {
+  const lines = [];
+  lines.push('AirportIP v10.2 自检日志 ' + new Date().toLocaleString('zh-CN'));
+  lines.push('分配状态: ' + (globalOn ? '已启动' : '未启动') + '  管理员: ' + (isAdmin() ? '是' : '否'));
+  lines.push('池子: 共 ' + pool.length + ' 个, 可用 ' + pool.filter((p) => p.latency).length + ' 个, 已占用 ' + pool.filter((p) => p.state === 'used').length + ' 个');
+  lines.push('');
+  lines.push('== 分配表 ==');
+  for (const w of extWindows) lines.push(`${w.label} 端口${w.port} 节点=${w.item ? w.item.name : '无'} 路由=${w.route}`);
+  for (const [idx, v] of mumuAssign) lines.push(`MuMu实例${idx} PID=${v.pid || ''} 节点=${v.item ? v.item.name : '无'} 路由=${v.route || '分配IP'}`);
+  for (const [k, v] of procAssign) lines.push(`${ownerTitle[k] || ''} (${k}) PID=${ownerPid[k] || ''} 节点=${v.name} 路由=${routeOverrides[k] === 'DIRECT' ? '国内直连' : '分配IP'}`);
+  lines.push('');
+  lines.push('== 内核配置摘要(不含节点凭据) ==');
+  try {
+    const cfg = fs.readFileSync(configPath(), 'utf8');
+    let section = '';
+    for (const line of cfg.split('\n')) {
+      if (/^[a-z-]+:/.test(line)) section = line.split(':')[0];
+      if (['listeners', 'rules', 'tun', 'dns'].includes(section)) lines.push(line);
+      else if (/^(mixed-port|allow-lan|mode|external-controller|ipv6):/.test(line)) lines.push(line);
+    }
+  } catch { lines.push('(还没生成配置)'); }
+  lines.push('');
+  lines.push('== 状态日志 ==');
+  lines.push(...statusLog);
+  const text = lines.join('\r\n').replace(/https?:\/\/\S+/g, '[链接已剔除]');
+  const file = path.join(app.getPath('desktop'), 'AirportIP自检日志.txt');
+  try {
+    fs.writeFileSync(file, '\ufeff' + text, 'utf8');
+    send('status', '自检日志已导出到桌面: AirportIP自检日志.txt (不含订阅链接和节点凭据)');
+    shell.showItemInFolder(file);
+    return { ok: true, message: '自检日志已导出到桌面' };
+  } catch (e) { send('status', '导出日志失败: ' + e.message); return { ok: false, message: '导出日志失败: ' + e.message }; }
 }
 let knownProcs = new Set();
 let procAssign = new Map();  // exe名 -> pool item
@@ -556,7 +679,9 @@ function writeGlobalCfg(mode) {
     'tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack: [any:53]\n' +
     'dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: [223.5.5.5, 8.8.8.8]\n' +
     'listeners:\n' + alive.map((p) =>
-      `  - name: in-${p.port}\n    type: mixed\n    port: ${p.port}\n    listen: 0.0.0.0\n    proxy: "${p.name}"`).join('\n') + '\n' +
+      `  - name: in-${p.port}\n    type: mixed\n    port: ${p.port}\n    listen: 127.0.0.1\n    proxy: "${p.name}"`).join('\n') +
+    (extWindows.length ? '\n' + extWindows.map((w) =>
+      `  - name: in-win${w.slot}\n    type: mixed\n    port: ${w.port}\n    listen: 127.0.0.1\n    proxy: "${w.route === '国内直连' || !w.item ? 'DIRECT' : w.item.name}"`).join('\n') : '') + '\n' +
     'proxies:\n' + proxiesBlock + group +
     'rules:\n' +
     Object.entries(routeOverrides).map(([exe, target]) => '  - ' + JSON.stringify(`PROCESS-NAME,${exe},${target}`) + '\n').join('') +
@@ -565,14 +690,41 @@ function writeGlobalCfg(mode) {
   return chosen;
 }
 function reloadCore() {
-  const data = JSON.stringify({ path: configPath() });
-  const req = http.request({ host: '127.0.0.1', port: 19090, path: '/configs?force=true', method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, (res) => {
+  return new Promise((resolve) => {
+    const data = JSON.stringify({ path: configPath() });
+    const req = http.request({ host: '127.0.0.1', port: 19090, path: '/configs?force=true', method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, (res) => {
+        let d = ''; res.on('data', (c) => d += c);
+        res.on('end', () => {
+          if (res.statusCode >= 300) { send('status', '配置热重载失败(' + res.statusCode + '): ' + d.slice(0, 160)); resolve(false); }
+          else resolve(true);
+        });
+      });
+    req.setTimeout(8000, () => { req.destroy(); send('status', '配置热重载超时, 内核没响应'); resolve(false); });
+    req.on('error', (e) => { send('status', '配置热重载失败, 内核没响应: ' + e.message); resolve(false); });
+    req.end(data);
+  });
+}
+function closeConnections(filterFn) {
+  return new Promise((resolve) => {
+    const req = http.get(API + '/connections', (res) => {
       let d = ''; res.on('data', (c) => d += c);
-      res.on('end', () => { if (res.statusCode >= 300) send('status', '配置热重载失败(' + res.statusCode + '): ' + d.slice(0, 160)); });
+      res.on('end', async () => {
+        let list = [];
+        try { list = JSON.parse(d).connections || []; } catch {}
+        const targets = list.filter((c) => { try { return filterFn(c.metadata || {}); } catch { return false; } });
+        await Promise.all(targets.map((c) => new Promise((r) => {
+          const del = http.request({ host: '127.0.0.1', port: 19090, path: '/connections/' + encodeURIComponent(c.id), method: 'DELETE' },
+            (res2) => { res2.resume(); res2.on('end', r); });
+          del.on('error', r);
+          del.end();
+        })));
+        resolve(targets.length);
+      });
     });
-  req.on('error', (e) => send('status', '配置热重载失败, 内核没响应: ' + e.message));
-  req.end(data);
+    req.setTimeout(5000, () => { req.destroy(); resolve(0); });
+    req.on('error', () => resolve(0));
+  });
 }
 function applyProcRule(name, item) {
   routeOverrides[name] = item.name;
@@ -585,8 +737,18 @@ function startFailover() {
   failoverTimer = setInterval(async () => {
     if (!globalOn) return;
     const assigned = [];
-    for (const [k, v] of procAssign) assigned.push({ key: k, item: v });
-    for (const [idx, v] of mumuAssign) assigned.push({ key: 'MuMu#' + idx, item: v.item, idx });
+    for (const [k, v] of procAssign) {
+      if (routeOverrides[k] === 'DIRECT') continue;  // 国内直连的行不碰, 不覆盖用户设置
+      assigned.push({ key: k, item: v });
+    }
+    for (const [idx, v] of mumuAssign) {
+      if (v.route === '国内直连') continue;
+      assigned.push({ key: 'MuMu#' + idx, item: v.item, idx });
+    }
+    for (const w of extWindows) {
+      if (w.route === '国内直连' || !w.item) continue;
+      assigned.push({ key: w.key, item: w.item, win: w });
+    }
     for (const a of assigned) {
       if (!a.item) continue;
       const d = await delayOf(a.item);
@@ -594,36 +756,88 @@ function startFailover() {
       const next = pickFromPool('全部');
       if (!next) { send('status', a.key + ' 的IP失效了, 池子里没有空闲IP可换'); continue; }
       a.item.latency = null; a.item.state = 'free';
-      if (a.key.startsWith('MuMu#')) assignMuMu(a.idx, (mumuAssign.get(a.idx) || {}).pid, next);
-      else { procAssign.set(a.key, next); manualAssign[a.key] = next; routeOverrides[a.key] = next.name; writeGlobalCfg(); reloadCore(); }
-      send('status', `${a.key} 的IP失效, 已无感换成 ${next.name}`);
+      if (a.win) {
+        a.win.item = next;  // 专属端口不变, 只换监听绑定的节点, 窗口不用重开
+        writeGlobalCfg();
+        const ok = await reloadCore();
+        if (ok) await closeConnections((m) => m.inboundName === 'in-win' + a.win.slot || Number(m.inboundPort) === a.win.port);
+        send('status', `${a.win.label} 的IP失效, 已无感换成 ${next.name}` + (ok ? '' : ' (热重载失败, 可能没生效)'));
+      } else if (a.key.startsWith('MuMu#')) {
+        assignMuMu(a.idx, (mumuAssign.get(a.idx) || {}).pid, next);
+        send('status', `${a.key} 的IP失效, 已无感换成 ${next.name}`);
+      } else {
+        procAssign.set(a.key, next); manualAssign[a.key] = next; routeOverrides[a.key] = next.name;
+        writeGlobalCfg();
+        const ok = await reloadCore();
+        if (ok) await closeConnections((m) => String(m.process || '').toLowerCase() === a.key.toLowerCase());
+        send('status', `${a.key} 的IP失效, 已无感换成 ${next.name}` + (ok ? '' : ' (热重载失败, 可能没生效)'));
+      }
       sendPoolTable();
     }
   }, 30000);
 }
+function startGlobal(mode) {
+  if (globalOn) { send('status', '分配已经在运行, 不用重复启动'); return { ok: true, message: '分配已经在运行' }; }
+  const alive = pool.filter((p) => p.latency && p.kind !== '未知');
+  if (!alive.length) { send('status', '等延迟测试完成再启动分配'); return { ok: false, message: '没有可用节点, 先拉取并测速' }; }
+  writeGlobalCfg(mode || '全部');
+  if (!isAdmin()) { send('status', '分配没生效: 不是管理员运行。关掉软件, 右键图标选「以管理员身份运行」'); return { ok: false, message: '不是管理员运行, 分配没生效' }; }
+  if (core) core.kill();
+  core = spawnCore();
+  core.stderr.on('data', (d) => { const t = d.toString().trim(); if (/error|fail|tun/i.test(t)) send('status', '内核报错: ' + t.slice(0, 200)); });
+  core.on('exit', (code) => { if (globalOn) { globalOn = false; send('global-state', false); send('status', '内核已退出 code=' + code + ', 分配没生效'); } });
+  globalOn = true;
+  knownProcs = new Set();  // 重新识别已打开的软件
+  send('global-state', true);
+  send('status', `分配已启动: 打开窗口随机分配IP, 没分配的软件直连不动`); startFailover();
+  return { ok: true, message: '分配已启动' };
+}
+function stopGlobal() {
+  if (!globalOn) { send('status', '分配本来就没启动'); return { ok: true, message: '分配本来就没启动' }; }
+  if (core) core.kill();
+  globalOn = false;
+  send('global-state', false);
+  send('status', '分配已停止。普通软件恢复直连; 独立窗口走专属代理端口, 停分配期间会断网(不回落本地IP), 重新启动分配后恢复');
+  return { ok: true, message: '分配已停止' };
+}
 function toggleGlobal(mode, route) {
   if (route) currentRoute = route;
-  const alive = pool.filter((p) => p.latency && p.kind !== '未知');
-  if (!alive.length) { send('status', '等延迟测试完成再启动分配'); return; }
-  if (!globalOn) {
-    const chosen = writeGlobalCfg(mode);
-    if (!isAdmin()) { send('status', '分配没生效: 不是管理员运行。关掉软件, 右键图标选「以管理员身份运行」'); return; }
-    if (core) core.kill();
-    core = spawn(corePath(), ['-d', path.dirname(configPath()), '-f', configPath()], { windowsHide: true });
-    core.stderr.on('data', (d) => { const t = d.toString().trim(); if (/error|fail|tun/i.test(t)) send('status', '内核报错: ' + t.slice(0, 200)); });
-    core.on('exit', (code) => { if (globalOn) { globalOn = false; send('global-state', false); send('status', '内核已退出 code=' + code + ', 分配没生效'); } });
-    globalOn = true;
-    knownProcs = new Set();  // 重新识别已打开的软件
-    send('global-state', true);
-    send('status', `分配已启动: 打开窗口随机分配IP, 没分配的软件直连不动`); startFailover();
-  } else {
-    if (core) core.kill();
-    globalOn = false;
-    send('global-state', false);
-    send('status', '分配已停止, 所有窗口恢复直连');
-  }
+  return globalOn ? stopGlobal() : startGlobal(mode);
 }
 
+function setOwnerRoute(owner, route) {
+  if (!owner) return;
+  if (owner.startsWith('Win#')) {
+    const w = extWindows.find((x) => x.key === owner);
+    if (!w) return;
+    w.route = route;
+    if (!globalOn) { send('status', `${w.label} 路由已设为${route} (分配未启动, 启动后生效)`); sendPoolTable(); return; }
+    writeGlobalCfg();
+    reloadCore().then(async (ok) => {
+      if (ok) await closeConnections((m) => m.inboundName === 'in-win' + w.slot || Number(m.inboundPort) === w.port);
+      send('status', ok ? `${w.label} 路由已生效: ${route}, 已有连接已断开, 刷新页面走新路由` : `${w.label} 路由热重载失败, 没生效`);
+      sendPoolTable();
+    });
+    return;
+  }
+  if (owner.startsWith('MuMu#')) {
+    const idx = parseInt(owner.slice(5), 10);
+    const entry = mumuAssign.get(idx);
+    if (entry) { entry.route = route; setMuMuProxy(idx, route === '国内直连' ? null : entry.item); }
+    send('status', `MuMu实例${idx} 路由已设为${route}`);
+    sendPoolTable();
+    return;
+  }
+  if (route === '国内直连') routeOverrides[owner] = 'DIRECT';
+  else { const it = procAssign.get(owner) || manualAssign[owner]; if (it) routeOverrides[owner] = it.name; }
+  if (!globalOn) { send('status', `${owner} 路由已设为${route} (分配未启动, 启动后生效)`); sendPoolTable(); return; }
+  writeGlobalCfg();
+  reloadCore().then(async (ok) => {
+    if (ok) await closeConnections((m) => String(m.process || '').toLowerCase() === owner.toLowerCase());
+    send('status', ok ? `${owner} 路由已生效: ${route}, 已有连接已断开, 刷新页面走新路由` : `${owner} 路由热重载失败, 没生效`);
+    sendPoolTable();
+  });
+}
 function isAdmin() {
   try {
     require('child_process').execSync('net session', { stdio: 'ignore' });
@@ -631,9 +845,118 @@ function isAdmin() {
   } catch { return false; }
 }
 
+// ---- 命令行自动化接口: Muse/快捷方式下令, 不用点界面 ----
+// 参数按出现顺序串行执行, 后一步等前一步完成; 每步结果写桌面 AirportIP-status.json
+// 无参数打开什么都不自动做(用户手动规则不变), 带参数是明确下令才执行
+const CLI_ACTIONS = ['--fetch', '--test', '--start', '--stop', '--make-shortcut', '--open-window', '--export-log', '--status'];
+const CLI_TIMEOUT = { '--fetch': 90000, '--test': 240000, '--start': 20000, '--stop': 20000, '--make-shortcut': 30000, '--open-window': 30000, '--export-log': 20000, '--status': 10000 };
+let cliLastRun = null;
+function parseCliActions(argv) {
+  return (argv || []).filter((a) => CLI_ACTIONS.includes(a));
+}
+function scrubText(t) {
+  return String(t == null ? '' : t).replace(/https?:\/\/\S+/g, '[链接已剔除]');
+}
+function statusSnapshot() {
+  const assigned = [];
+  for (const w of extWindows) assigned.push({ key: w.key, label: w.label, pid: '', node: w.item ? w.item.name : '', route: w.route || '分配IP', port: w.port });
+  for (const [idx, v] of mumuAssign) assigned.push({ key: 'MuMu#' + idx, label: 'MuMu实例' + idx, pid: v.pid || '', node: v.item ? v.item.name : '', route: v.route || '分配IP' });
+  for (const [k, v] of procAssign) assigned.push({ key: k, label: ownerTitle[k] || k, pid: ownerPid[k] || '', node: v.name, route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '分配IP' });
+  return {
+    version: 'AirportIP v10.2',
+    updatedAt: new Date().toISOString(),
+    globalOn,
+    admin: isAdmin(),
+    poolTotal: pool.length,
+    aliveCount: pool.filter((p) => p.latency).length,
+    usedCount: pool.filter((p) => p.state === 'used').length,
+    assigned,
+    extWindows: extWindows.map((w) => ({ key: w.key, label: w.label, slot: w.slot, port: w.port, node: w.item ? w.item.name : '', route: w.route || '分配IP' })),
+    cli: cliLastRun,
+    recentStatus: statusLog.slice(-50).map(scrubText),
+  };
+}
+function writeStatusFile() {
+  const file = path.join(app.getPath('desktop'), 'AirportIP-status.json');
+  try {
+    fs.writeFileSync(file, JSON.stringify(statusSnapshot(), null, 2), 'utf8');
+    return { ok: true, message: '状态已写入桌面 AirportIP-status.json' };
+  } catch (e) {
+    return { ok: false, message: '写状态文件失败: ' + e.message };
+  }
+}
+async function runOneCliAction(action) {
+  if (action === '--fetch') {
+    let extras = [];
+    try { extras = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'extra-subs.json'), 'utf8')); } catch {}
+    if (!extras.length) return { ok: false, message: '没有已保存的订阅链接, 先在界面粘贴链接点一次「添加私有订阅」' };
+    send('status', '命令行下令: 拉取机场订阅中...');
+    return initPool('priv');
+  }
+  if (action === '--test') {
+    if (!pool.length) return { ok: false, message: '池子是空的, 先 --fetch 拉取节点' };
+    send('status', '命令行下令: 开始测速...');
+    return testPool();
+  }
+  if (action === '--start') return startGlobal('全部');
+  if (action === '--stop') return stopGlobal();
+  if (action === '--make-shortcut') return createShortcut();
+  if (action === '--open-window') return openIndependentWindow();
+  if (action === '--export-log') return exportLog();
+  if (action === '--status') return writeStatusFile();
+  return { ok: false, message: '未知参数 ' + action };
+}
+let cliChain = Promise.resolve();
+function runCliActions(actions, source) {
+  if (!actions.length) return Promise.resolve();
+  cliChain = cliChain.then(async () => {
+    const run = { source, startedAt: new Date().toISOString(), actions: actions.slice(), results: [] };
+    cliLastRun = run;
+    send('status', '命令行下令执行: ' + actions.join(' '));
+    let aborted = false;
+    for (const action of actions) {
+      if (aborted) {
+        run.results.push({ action, ok: false, skipped: true, message: '前一步失败, 本步跳过' });
+        continue;
+      }
+      const t0 = Date.now();
+      let result;
+      try {
+        result = await Promise.race([
+          Promise.resolve().then(() => runOneCliAction(action)),
+          new Promise((resolve) => setTimeout(() => resolve({ ok: false, timeout: true, message: action + ' 执行超时(' + Math.round(CLI_TIMEOUT[action] / 1000) + '秒), 后续步骤跳过' }), CLI_TIMEOUT[action])),
+        ]);
+      } catch (e) {
+        result = { ok: false, message: action + ' 执行出错: ' + e.message };
+      }
+      result = result || { ok: false, message: action + ' 没有返回结果' };
+      run.results.push({ action, ok: !!result.ok, timeout: !!result.timeout, message: scrubText(result.message || ''), ms: Date.now() - t0 });
+      send('status', '命令行 ' + action + (result.ok ? ' 成功: ' : ' 失败: ') + scrubText(result.message || ''));
+      if (!result.ok) aborted = true;
+      writeStatusFile();  // 每步结果都落盘, Muse 读 status json 就知道进度
+    }
+    run.finishedAt = new Date().toISOString();
+    run.ok = run.results.every((r) => r.ok);
+    writeStatusFile();
+    sendPoolTable();
+  }).catch((e) => send('status', '命令行执行出错: ' + e.message));
+  return cliChain;
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', (e, argv) => {
+    const actions = parseCliActions(argv);
+    if (actions.length) runCliActions(actions, 'second-instance');
+    else focusControl();
+  });
+}
 app.whenReady().then(() => {
+  if (!gotLock) return;
   controlWin = new BrowserWindow({
-    width: 780, height: 560, title: '单机单IP',
+    width: 780, height: 560, title: 'AirportIP v10.2',
     webPreferences: { nodeIntegration: true, contextIsolation: false },
   });
   controlWin.loadFile('index.html');
@@ -642,16 +965,21 @@ app.whenReady().then(() => {
       send('pool', '警告: 没用管理员身份运行, 窗口分配不会生效! 关掉软件右键以管理员身份运行');
       send('status', '警告: 没用管理员身份运行, 窗口分配不会生效! 关掉软件, 右键以管理员身份运行');
     }
-    send('status', '粘贴机场订阅链接, 点添加私有订阅拉取');
+    const coldActions = parseCliActions(process.argv);
+    send('status', coldActions.length
+      ? '命令行下令: ' + coldActions.join(' ')
+      : '粘贴机场订阅链接, 点添加私有订阅拉取');
     startProcessWatcher();
     watchExtWindows();
     setInterval(sendPoolTable, 3000);
     try { const ex = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'),'extra-subs.json'),'utf8')); if (ex[0]) send('saved-sub', ex[ex.length-1]); } catch {}
+    if (coldActions.length) runCliActions(coldActions, 'cold-start');
   });
   ipcMain.on('open-window', (e, mode) => openWindow(mode));
   ipcMain.on('global-mode', (e, mode, route) => toggleGlobal(mode, route));
-  ipcMain.on('open-360', (e, mode) => open360(mode));
-  ipcMain.on('open-chrome', (e, mode) => openChrome(mode));
+  ipcMain.on('open-chrome', () => openIndependentWindow());
+  ipcMain.on('create-shortcut', () => createShortcut());
+  ipcMain.on('export-log', () => exportLog());
   ipcMain.on('set-route', (e, name, route) => setRoute(name, route));
   ipcMain.on('pick-window', () => pickWindow());
   ipcMain.on('refresh-pool', () => { send('status', '重新拉取IP池...'); initPool('priv'); });
@@ -681,6 +1009,23 @@ app.whenReady().then(() => {
     for (const [k, v] of [...procAssign]) if (v === item && k !== owner) { procAssign.delete(k); delete routeOverrides[k]; }
     for (const k in manualAssign) if (manualAssign[k] === item && k !== owner) { delete manualAssign[k]; delete routeOverrides[k]; }
     for (const [idx, v] of [...mumuAssign]) if (v.item === item && 'MuMu#' + idx !== owner) { mumuAssign.delete(idx); setMuMuProxy(idx, null); }
+    for (const w of extWindows) if (w.item === item && w.key !== owner) { w.item = null; w.route = '国内直连'; }
+    if (owner.startsWith('Win#')) {
+      const w = extWindows.find((x) => x.key === owner);
+      if (!w) return;
+      if (w.item && w.item !== item) w.item.state = 'free';
+      item.state = 'used';
+      w.item = item; w.route = '分配IP';
+      if (globalOn) {
+        writeGlobalCfg();
+        reloadCore().then(async (ok) => {
+          if (ok) await closeConnections((m) => m.inboundName === 'in-win' + w.slot || Number(m.inboundPort) === w.port);
+          send('status', ok ? `${w.label} 已手动改为IP: ${item.name}, 已有连接已断开` : `${w.label} 换IP热重载失败, 没生效`);
+          sendPoolTable();
+        });
+      } else { send('status', `${w.label} 已手动改为IP: ${item.name} (分配未启动, 启动后生效)`); sendPoolTable(); }
+      return;
+    }
     if (owner.startsWith('MuMu#')) {
       const idx = parseInt(owner.slice(5), 10);
       assignMuMu(idx, (mumuAssign.get(idx) || {}).pid, item);
@@ -693,26 +1038,16 @@ app.whenReady().then(() => {
     item.state = 'used';
     procAssign.set(owner, item); manualAssign[owner] = item;
     routeOverrides[owner] = item.name;
-    if (globalOn) { writeGlobalCfg(); reloadCore(); }
-    send('status', `${owner} 已手动改为IP: ${item.name}` + (globalOn ? '' : ' (分配未启动, 启动后生效)'));
-    sendPoolTable();
+    if (globalOn) {
+      writeGlobalCfg();
+      reloadCore().then(async (ok) => {
+        if (ok) await closeConnections((m) => String(m.process || '').toLowerCase() === owner.toLowerCase());
+        send('status', ok ? `${owner} 已手动改为IP: ${item.name}, 已有连接已断开` : `${owner} 换IP热重载失败, 没生效`);
+        sendPoolTable();
+      });
+    } else { send('status', `${owner} 已手动改为IP: ${item.name} (分配未启动, 启动后生效)`); sendPoolTable(); }
   });
-  ipcMain.on('set-owner-route', (e, owner, route) => {
-    if (!owner) return;
-    if (owner.startsWith('MuMu#')) {
-      const idx = parseInt(owner.slice(5), 10);
-      const entry = mumuAssign.get(idx);
-      if (entry) { entry.route = route; setMuMuProxy(idx, route === '国内直连' ? null : entry.item); }
-      send('status', `MuMu实例${idx} 路由已设为${route}`);
-      sendPoolTable();
-      return;
-    }
-    if (route === '国内直连') routeOverrides[owner] = 'DIRECT';
-    else { const it = procAssign.get(owner) || manualAssign[owner]; if (it) routeOverrides[owner] = it.name; }
-    if (globalOn) { writeGlobalCfg(); reloadCore(); }
-    send('status', `${owner} 路由已设为${route}`);
-    sendPoolTable();
-  });
+  ipcMain.on('set-owner-route', (e, owner, route) => setOwnerRoute(owner, route));
 });
 app.on('window-all-closed', () => {
   if (core) core.kill();

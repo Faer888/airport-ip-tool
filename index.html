@@ -1,4 +1,4 @@
-<!DOCTYPE html><html><head><meta charset="utf-8"><title>AirportIP v9</title>
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>AirportIP v10.2</title>
 <style>body{font-family:sans-serif;margin:10px}button{padding:8px}input{padding:8px}#status{padding:10px;background:#eee}table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left;overflow:hidden;white-space:nowrap}th:nth-child(1){width:90px}th:nth-child(2){width:70px}th:nth-child(3){width:60px}th:nth-child(4){width:260px}th:nth-child(5){width:80px}th:nth-child(6){width:110px}th:nth-child(7){width:80px}select{max-width:250px;width:100%}</style></head>
 <body>
 <div>
@@ -9,6 +9,8 @@
 <button id="addsub">添加私有订阅</button>
 <input id="interval" placeholder="定时分钟" size="8">
 <button id="setinterval">设置定时重拉</button>
+<button id="shortcut">生成桌面快捷方式</button>
+<button id="exportlog">导出自检日志</button>
 </div>
 <div id="status">粘贴机场订阅链接，点添加私有订阅拉取</div>
 <div id="pool"></div>
@@ -21,6 +23,8 @@ document.getElementById('test').onclick=()=>ipcRenderer.send('test-pool');
 document.getElementById('addsub').onclick=()=>{const u=document.getElementById('suburl').value.trim();if(u)ipcRenderer.send('add-sub',u);};
 document.getElementById('setinterval').onclick=()=>ipcRenderer.send('set-interval',document.getElementById('interval').value);
 document.getElementById('pick').onclick=()=>ipcRenderer.send('pick-window');
+document.getElementById('shortcut').onclick=()=>ipcRenderer.send('create-shortcut');
+document.getElementById('exportlog').onclick=()=>ipcRenderer.send('export-log');
 ipcRenderer.on('status',(e,m)=>status.textContent=m);
 ipcRenderer.on('pool',(e,m)=>document.getElementById('pool').textContent=m);
 ipcRenderer.on('saved-sub',(e,u)=>document.getElementById('suburl').value=u);
