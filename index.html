@@ -1,9 +1,9 @@
-<!DOCTYPE html><html><head><meta charset="utf-8"><title>AirportIP v6</title>
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>AirportIP v7</title>
 <style>body{font-family:sans-serif;margin:10px}button{padding:8px}input{padding:8px}#status{padding:10px;background:#eee}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left}</style></head>
 <body>
 <div>
 <button id="global">开启全局模式</button>
-<button id="pick">◎ 按住拖到窗口上分配IP</button>
+<button id="pick">◎ 点这里再点目标窗口分配IP</button>
 <button id="test">开始测速</button>
 <input id="suburl" placeholder="粘贴机场订阅链接" size="40">
 <button id="addsub">添加私有订阅</button>
@@ -12,7 +12,7 @@
 </div>
 <div id="status">粘贴机场订阅链接，点添加私有订阅拉取</div>
 <div id="pool"></div>
-<table><thead><tr><th>IP节点</th><th>延迟ms</th><th>状态</th><th>分配给</th><th>路由</th></tr></thead><tbody id="rows"></tbody></table>
+<table><thead><tr><th>IP节点</th><th>延迟ms</th><th>状态</th><th>分配给</th><th>进程ID</th><th>路由</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
 <script>
 const {ipcRenderer}=require('electron');
 const status=document.getElementById('status');
@@ -20,18 +20,20 @@ document.getElementById('global').onclick=()=>ipcRenderer.send('global-mode','�
 document.getElementById('test').onclick=()=>ipcRenderer.send('test-pool');
 document.getElementById('addsub').onclick=()=>{const u=document.getElementById('suburl').value.trim();if(u)ipcRenderer.send('add-sub',u);};
 document.getElementById('setinterval').onclick=()=>ipcRenderer.send('set-interval',document.getElementById('interval').value);
-document.getElementById('pick').addEventListener('mousedown',()=>ipcRenderer.send('pick-window'));
+document.getElementById('pick').onclick=()=>ipcRenderer.send('pick-window');
 ipcRenderer.on('status',(e,m)=>status.textContent=m);
 ipcRenderer.on('pool',(e,m)=>document.getElementById('pool').textContent=m);
 ipcRenderer.on('saved-sub',(e,u)=>document.getElementById('suburl').value=u);
 ipcRenderer.on('global-state',(e,on)=>document.getElementById('global').textContent=on?'关闭全局模式':'开启全局模式');
-let owners=[];
-ipcRenderer.on('pool-table',(e,rows)=>{
-  owners=[...new Set(rows.map(r=>r.owner).filter(Boolean))];
+ipcRenderer.on('pool-table',(e,data)=>{
+  const rows=data.rows||[]; const owners=data.owners||[];
   document.getElementById('rows').innerHTML=rows.map(r=>`<tr><td>${r.name}</td><td>${r.delay}</td><td>${r.owner?'已分配':'空闲'}</td>
-  <td><select onchange="assignNode('${r.name.replace(/'/g,"\\'")}',this.value)"><option value="">${r.owner||'选择窗口/软件'}</option>${owners.map(o=>`<option ${o===r.owner?'selected':''}>${o}</option>`).join('')}</select></td>
-  <td>${r.owner?`<select onchange="setRoute('${r.owner}',this.value)"><option ${r.route==='全局分配'?'selected':''}>全局分配</option><option ${r.route==='国内直连'?'selected':''}>国内直连</option></select>`:''}</td></tr>`).join('');
+  <td><select onchange="assignNode('${r.name.replace(/'/g,"\\'")}',this.value)"><option value="">${r.owner||'选择窗口/软件'}</option>${owners.map(o=>`<option value="${o.key}" ${o.key===r.ownerKey?'selected':''}>${o.label}${o.pid?' (ID '+o.pid+')':''}</option>`).join('')}</select></td>
+  <td>${r.pid||''}</td>
+  <td>${r.owner?`<select onchange="setRoute('${r.ownerKey}',this.value)"><option ${r.route==='全局分配'?'selected':''}>全局分配</option><option ${r.route==='国内直连'?'selected':''}>国内直连</option></select>`:''}</td>
+  <td>${r.owner?`<button onclick="disconnectOwner('${r.ownerKey}')">断开</button>`:''}</td></tr>`).join('');
 });
 window.assignNode=(n,o)=>{if(o)ipcRenderer.send('assign-node',n,o);};
 window.setRoute=(o,r)=>ipcRenderer.send('set-owner-route',o,r);
+window.disconnectOwner=(o)=>ipcRenderer.send('disconnect',o);
 </script></body></html>

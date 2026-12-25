@@ -146,14 +146,23 @@ async function testPool() {
   }
 }
 
+let ownerPid = {};  // ownerKey -> pid
+let mumuAssign = new Map();  // 实例序号 -> {item, pid, adbPort, route}
+function ownerOf(p) {
+  for (const [idx, v] of mumuAssign) if (v.item === p) return { key: 'MuMu#' + idx, label: 'MuMu实例' + idx, pid: v.pid || '', route: v.route || '全局分配' };
+  for (const [k, v] of procAssign) if (v === p) return { key: k, label: k, pid: ownerPid[k] || '', route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '全局分配' };
+  for (const k in manualAssign) if (manualAssign[k] === p) return { key: k, label: k, pid: ownerPid[k] || '', route: routeOverrides[k] === 'DIRECT' ? '国内直连' : '全局分配' };
+  return null;
+}
 function sendPoolTable() {
   const rows = pool.filter((p) => p.latency).map((p) => {
-    let owner = '';
-    for (const [k, v] of procAssign) if (v === p) owner = k;
-    for (const k in manualAssign) if (manualAssign[k] === p) owner = k;
-    return { name: p.name, delay: p.latency, owner, route: owner ? (routeOverrides[owner] === 'DIRECT' ? '国内直连' : '全局分配') : '' };
+    const o = ownerOf(p);
+    return { name: p.name, delay: p.latency, owner: o ? o.label : '', ownerKey: o ? o.key : '', pid: o ? o.pid : '', route: o ? o.route : '' };
   });
-  send('pool-table', rows);
+  const owners = [];
+  for (const [idx, v] of mumuAssign) owners.push({ key: 'MuMu#' + idx, label: 'MuMu实例' + idx, pid: v.pid || '' });
+  for (const k of new Set([...procAssign.keys(), ...Object.keys(manualAssign)])) owners.push({ key: k, label: k, pid: ownerPid[k] || '' });
+  send('pool-table', { rows, owners });
 }
 let lastRegion = '';
 function pickFromPool(mode) {
@@ -165,8 +174,8 @@ function pickFromPool(mode) {
     const res = free.filter((p) => p.kind === '家宽');
     if (res.length) free = res;
   }
-  // 地区轮换: 优先选与上次不同地区的节点, 避免窗口IP集中
-  let item = free.find((p) => p.region !== lastRegion) || free[0] || null;
+  // 随机分配: 不按延迟顺序拿, 要低延迟的在表格里手动切换
+  let item = free.length ? free[Math.floor(Math.random() * free.length)] : null;
   if (item) { item.state = 'used'; lastRegion = item.region; }
   return item;
 }
@@ -202,8 +211,88 @@ async function openWindow(mode) {
 let globalOn = false;
 let routeOverrides = {};
 let manualAssign = {};  // exe -> item
+// ---- MuMu 每实例一个IP: 句柄/PID识别实例, ADB把代理写进实例内部 ----
+let adbPathCache = null;
+function findAdb(cb) {
+  if (adbPathCache) return cb(adbPathCache);
+  const { exec } = require('child_process');
+  const ps = "Get-Process MuMuNxDevice -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path";
+  exec(`powershell -NoProfile -Command "${ps}"`, { windowsHide: true }, (err, stdout) => {
+    const procPath = (stdout || '').trim().split('\n').pop().trim();
+    const candidates = [];
+    if (procPath) {
+      const dir = path.dirname(procPath);
+      candidates.push(path.join(dir, 'adb.exe'), path.join(dir, '..', 'shell', 'adb.exe'), path.join(dir, '..', 'adb.exe'));
+    }
+    candidates.push(
+      'C:\\Program Files\\Netease\\MuMuPlayer-12.0\\shell\\adb.exe',
+      'C:\\Program Files\\Netease\\MuMuPlayerGlobal-12.0\\shell\\adb.exe',
+      'D:\\Program Files\\Netease\\MuMuPlayer-12.0\\shell\\adb.exe');
+    adbPathCache = candidates.find((c) => fs.existsSync(c)) || null;
+    cb(adbPathCache);
+  });
+}
+function adbCmd(args, cb) {
+  findAdb((adb) => {
+    if (!adb) return cb(new Error('没找到MuMu自带的adb.exe'));
+    require('child_process').execFile(adb, args, { windowsHide: true, timeout: 15000 }, (err, stdout, stderr) => cb(err, (stdout || '') + (stderr || '')));
+  });
+}
+function setMuMuProxy(idx, item, cb) {
+  const entry = mumuAssign.get(idx);
+  const adbPort = entry ? entry.adbPort : 16384 + idx * 32;
+  const value = item ? `10.0.2.2:${item.port}` : ':0';
+  adbCmd(['connect', '127.0.0.1:' + adbPort], () => {
+    adbCmd(['-s', '127.0.0.1:' + adbPort, 'shell', 'settings', 'put', 'global', 'http_proxy', value], (err, out) => {
+      if (err) { send('status', `MuMu实例${idx} 代理写入失败: ` + String(out || err.message).slice(0, 120)); if (cb) cb(false); return; }
+      adbCmd(['-s', '127.0.0.1:' + adbPort, 'shell', 'settings', 'get', 'global', 'http_proxy'], (e2, out2) => {
+        const got = (out2 || '').trim().split('\n').pop().trim();
+        send('status', item ? `MuMu实例${idx} 已分配IP: ${item.name} (实例内代理 ${got})` : `MuMu实例${idx} 代理已清除`);
+        if (cb) cb(got === value);
+      });
+    });
+  });
+}
+function assignMuMu(idx, pid, item) {
+  const old = mumuAssign.get(idx);
+  if (old && old.item && old.item !== item) old.item.state = 'free';
+  item.state = 'used';
+  mumuAssign.set(idx, { item, pid: pid || (old && old.pid) || '', adbPort: 16384 + idx * 32, route: '全局分配' });
+  setMuMuProxy(idx, item);
+  sendPoolTable();
+}
+let mumuScanning = false;
+function scanMuMu() {
+  if (!globalOn || mumuScanning) return;
+  if (!pool.some((p) => p.latency && p.state === 'free')) return;
+  mumuScanning = true;
+  const { exec } = require('child_process');
+  const ps = "Get-Process MuMuNxDevice -ErrorAction SilentlyContinue | Sort-Object StartTime | ForEach-Object { $_.Id }";
+  exec(`powershell -NoProfile -Command "${ps}"`, { windowsHide: true }, (err, stdout) => {
+    const pids = (stdout || '').trim().split('\n').map((s) => s.trim()).filter(Boolean);
+    if (!pids.length) { mumuScanning = false; return; }
+    // 逐个探测ADB端口, 哪个端口通就是哪个实例在运行
+    let idx = 0;
+    const probe = () => {
+      if (idx > 7) { mumuScanning = false; sendPoolTable(); return; }
+      const cur = idx; idx += 1;
+      const port = 16384 + cur * 32;
+      adbCmd(['connect', '127.0.0.1:' + port], (e, out) => {
+        const ok = /connected to/i.test(out || '') && !/cannot|failed|refused/i.test(out || '');
+        if (ok && !mumuAssign.has(cur)) {
+          const item = pickFromPool('全部');
+          if (item) assignMuMu(cur, pids[cur] || pids[pids.length - 1], item);
+        } else if (ok && mumuAssign.has(cur) && !mumuAssign.get(cur).pid) {
+          mumuAssign.get(cur).pid = pids[cur] || '';
+        }
+        probe();
+      });
+    };
+    probe();
+  });
+}
 function pickWindow() {
-  send('status', '拖到目标窗口上松开鼠标...');
+  send('status', '点选模式: 现在去点一下目标窗口...');
   const { exec: exec2 } = require('child_process');
   const waitPs = `
 Add-Type @"
@@ -211,7 +300,9 @@ using System; using System.Runtime.InteropServices;
 public class M { [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int k); }
 "@
 while (([M]::GetAsyncKeyState(1) -band 0x8000) -ne 0) { Start-Sleep -Milliseconds 50 }
-Write-Output "released"
+while (([M]::GetAsyncKeyState(1) -band 0x8000) -eq 0) { Start-Sleep -Milliseconds 50 }
+while (([M]::GetAsyncKeyState(1) -band 0x8000) -ne 0) { Start-Sleep -Milliseconds 50 }
+Write-Output "clicked"
 `;
   const waitFile = path.join(app.getPath('userData'), 'wait-release.ps1');
   fs.writeFileSync(waitFile, waitPs);
@@ -247,28 +338,54 @@ Write-Output ($proc.ProcessName + ".exe|" + $pid2 + "|" + $sb.ToString())
       if (err) send('status', '抓窗口出错: ' + String(stderr || err.message).slice(0, 150));
       const out = (stdout || '').trim().split('\n').pop() || '';
       const [exe, pid, title] = out.split('|');
-      if (!exe || exe === '.exe') { send('status', '没抓到窗口, 把鼠标移到目标窗口上再松开'); return; }
-      if (exe.toLowerCase() === path.basename(process.execPath).toLowerCase()) { send('status', '拖到的是本软件自己, 没分配。按住按钮拖到目标软件窗口上再松开'); return; }
-      if (manualAssign[exe] || procAssign.has(exe)) { send('status', exe + ' 已经分配过了, 先在表格里断开再重新拖'); return; }
-      const item = pickFromPool('家宽优先');
-      if (!item) { send('status', '池子里没有能用的空闲IP'); return; }
+      if (!exe || exe === '.exe') { send('status', '没抓到窗口, 再点一次按钮然后点目标窗口'); return; }
+      if (exe.toLowerCase() === path.basename(process.execPath).toLowerCase()) { send('status', '点到的是本软件自己, 没分配。点按钮后去点目标软件窗口'); return; }
+      const item = pickFromPool('全部');
+      if (!item) { send('status', '池子里没有能用的空闲IP, 先测速'); return; }
+      if (!globalOn) toggleGlobal('全部', '全局分配');
+      if (/MuMu/i.test(exe)) {
+        // 句柄拿到PID, 对上是哪个MuMu实例; 对不上就分给还没分配的实例
+        let idx = -1;
+        for (const [i, v] of mumuAssign) if (String(v.pid) === String(pid)) idx = i;
+        if (idx < 0) { for (let i = 0; i < 8; i++) if (!mumuAssign.has(i)) { idx = i; break; } }
+        if (idx < 0) { item.state = 'free'; send('status', 'MuMu实例都已分配, 在表格里手动切换或断开'); return; }
+        assignMuMu(idx, pid, item);
+        send('status', `已抓到MuMu窗口「${title || exe}」进程ID ${pid}, 分配给实例${idx}: ${item.name}`);
+        return;
+      }
+      const oldItem = manualAssign[exe] || procAssign.get(exe);
+      if (oldItem && oldItem !== item) oldItem.state = 'free';
       manualAssign[exe] = item;
+      procAssign.set(exe, item);
+      ownerPid[exe] = pid;
       routeOverrides[exe] = item.name;
-      if (!globalOn) toggleGlobal('家宽优先', '全局分配');
       send('window-opened', { no: exe, node: item.label || item.name, kind: item.kind, delay: item.latency });
-      send('status', `已抓到窗口「${title || exe}」(${exe}), 分配IP: ${item.label || item.name}`);
+      send('status', `已抓到窗口「${title || exe}」(${exe} 进程ID ${pid}), 分配IP: ${item.label || item.name}`);
       if (globalOn) { writeGlobalCfg(); reloadCore(); }
+      sendPoolTable();
     });
 }
 function disconnect(name) {
+  if (name.startsWith('MuMu#')) {
+    const idx = parseInt(name.slice(5), 10);
+    const entry = mumuAssign.get(idx);
+    if (entry && entry.item) entry.item.state = 'free';
+    mumuAssign.delete(idx);
+    setMuMuProxy(idx, null);
+    send('status', `MuMu实例${idx} 已断开, IP释放回池子, 实例内代理已清除`);
+    sendPoolTable();
+    return;
+  }
   const item = manualAssign[name] || procAssign.get(name);
   if (item) item.state = 'free';
   delete manualAssign[name];
   procAssign.delete(name);
   delete routeOverrides[name];
+  delete ownerPid[name];
   send('window-closed', { no: name });
   send('status', name + ' 已手动断开, IP释放回池子');
   if (globalOn) { writeGlobalCfg(); reloadCore(); }
+  sendPoolTable();
 }  // 进程名 -> 'DIRECT' 或节点名
 function setRoute(name, route) {
   const exe = name.endsWith('.exe') ? name : null;
@@ -368,31 +485,45 @@ function startProcessWatcher() {
     exec('tasklist /fo csv /nh', { windowsHide: true }, (err, stdout) => {
       if (err || !globalOn) return;
       const names = new Set();
+      const pidOf = {};
       for (const line of stdout.split('\n')) {
-        const m = line.match(/^"([^"]+\.exe)"/i);
-        if (m) names.add(m[1]);
+        const m = line.match(/^"([^"]+\.exe)","(\d+)"/i);
+        if (m) { names.add(m[1]); if (!pidOf[m[1]]) pidOf[m[1]] = m[2]; }
       }
+      scanMuMu();
       if (knownProcs.size === 0) {
         knownProcs = names;
         for (const name of names) {
-          if (/^(chrome|360chrome|360se|msedge|firefox|BitBrowser|MuMu|QQ|WeChat|Telegram)\.exe$/i.test(name) && !procAssign.has(name)) {
-            const item = pickFromPool('家宽优先');
-            if (item) { procAssign.set(name, item); applyProcRule(name, item);
+          if (/MuMu/i.test(name)) continue;
+          if (/(chrome|360|msedge|firefox|BitBrowser|QQ|WeChat|Telegram|brave|opera)/i.test(name) && !procAssign.has(name)) {
+            const item = pickFromPool('全部');
+            if (item) { procAssign.set(name, item); ownerPid[name] = pidOf[name]; applyProcRule(name, item);
               send('window-opened', { no: name, node: item.label || item.name, kind: item.kind, delay: item.latency });
-              send('status', `已打开软件 ${name} 分配IP: ${item.label || item.name}`); }
+              send('status', `已打开软件 ${name} (进程ID ${pidOf[name]}) 分配IP: ${item.label || item.name}`); }
           }
         }
         return;
+      }
+      for (const name of names) {
+        if (procAssign.has(name) && pidOf[name]) ownerPid[name] = pidOf[name];
+        if (/MuMu/i.test(name)) continue;
+        if (/(chrome|360|msedge|firefox|BitBrowser|QQ|WeChat|Telegram|brave|opera)/i.test(name) && !procAssign.has(name) && knownProcs.has(name)) {
+          const item = pickFromPool('全部');
+          if (item) { procAssign.set(name, item); ownerPid[name] = pidOf[name]; applyProcRule(name, item);
+            send('status', `已打开软件 ${name} (进程ID ${pidOf[name]}) 分配IP: ${item.label || item.name}`); }
+        }
       }
       const selfExe = path.basename(process.execPath).toLowerCase();
       for (const name of names) {
         if (name.toLowerCase() === selfExe) continue;
         if (/^(dllhost|svchost|conhost|RuntimeBroker|ApplicationFrameHost|SearchHost|StartMenuExperienceHost|SystemSettings|explorer|csrss|winlogon|dwm|fontdrvhost|sihost|taskhostw|ctfmon|smartscreen|SecurityHealthService|MsMpEng|WmiPrvSE|spoolsv|SearchIndexer|audiodg|lsass|services|wininit|Registry|Memory Compression)\.exe$/i.test(name)) continue;
+        if (/MuMu/i.test(name)) continue;
         const group = name.replace(/(NxDevice|NxSVC|Helper|Service|Update|Tray|Launcher|Render|GPU|Utility|Broker|Host|Agent|Daemon|Worker|Child|Sub|Main|Core|Engine|Plugin|Extension|Monitor|Guard|Watch|Daemon)\.exe$/i, '');
         if (!knownProcs.has(name) && ![...procAssign.keys()].some((k) => k.startsWith(group))) {
-          const item = pickFromPool('家宽优先');
+          const item = pickFromPool('全部');
           if (item) {
             procAssign.set(name, item);
+            ownerPid[name] = pidOf[name];
             applyProcRule(name, item);
             send('window-opened', { no: name, node: item.label || item.name, kind: item.kind, delay: item.latency });
             send('status', `新软件 ${name} 已分配IP: ${item.label || item.name}`);
@@ -434,7 +565,7 @@ function writeGlobalCfg(mode) {
     'tun:\n  enable: true\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack: [any:53]\n' +
     'dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: [223.5.5.5, 8.8.8.8]\n' +
     'listeners:\n' + alive.map((p) =>
-      `  - name: in-${p.port}\n    type: mixed\n    port: ${p.port}\n    listen: 127.0.0.1\n    proxy: "${p.name}"`).join('\n') + '\n' +
+      `  - name: in-${p.port}\n    type: mixed\n    port: ${p.port}\n    listen: 0.0.0.0\n    proxy: "${p.name}"`).join('\n') + '\n' +
     'proxies:\n' + proxiesBlock + group +
     'rules:\n' +
     Object.entries(routeOverrides).map(([exe, target]) => '  - ' + JSON.stringify(`PROCESS-NAME,${exe},${target}`) + '\n').join('') +
@@ -542,6 +673,14 @@ app.whenReady().then(() => {
     if (!item || !owner) return;
     for (const [k, v] of [...procAssign]) if (v === item && k !== owner) { procAssign.delete(k); delete routeOverrides[k]; }
     for (const k in manualAssign) if (manualAssign[k] === item && k !== owner) { delete manualAssign[k]; delete routeOverrides[k]; }
+    for (const [idx, v] of [...mumuAssign]) if (v.item === item && 'MuMu#' + idx !== owner) { mumuAssign.delete(idx); setMuMuProxy(idx, null); }
+    if (owner.startsWith('MuMu#')) {
+      const idx = parseInt(owner.slice(5), 10);
+      assignMuMu(idx, (mumuAssign.get(idx) || {}).pid, item);
+      send('status', `MuMu实例${idx} 已手动改为IP: ${item.name}`);
+      sendPoolTable();
+      return;
+    }
     const old = procAssign.get(owner) || manualAssign[owner];
     if (old && old !== item) old.state = 'free';
     item.state = 'used';
@@ -553,6 +692,14 @@ app.whenReady().then(() => {
   });
   ipcMain.on('set-owner-route', (e, owner, route) => {
     if (!owner) return;
+    if (owner.startsWith('MuMu#')) {
+      const idx = parseInt(owner.slice(5), 10);
+      const entry = mumuAssign.get(idx);
+      if (entry) { entry.route = route; setMuMuProxy(idx, route === '国内直连' ? null : entry.item); }
+      send('status', `MuMu实例${idx} 路由已设为${route}`);
+      sendPoolTable();
+      return;
+    }
     if (route === '国内直连') routeOverrides[owner] = 'DIRECT';
     else { const it = procAssign.get(owner) || manualAssign[owner]; if (it) routeOverrides[owner] = it.name; }
     if (globalOn) { writeGlobalCfg(); reloadCore(); }
